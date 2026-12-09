@@ -257,7 +257,9 @@ fn recent_open_keeps_the_file_page_until_a_document_arrives() {
         h.run_steps(3);
         h.state_mut().open_path_in_background(missing);
         assert_eq!(h.state().fresh_status(), Some("Still opening Ready recent.deckcraft"));
-        assert_eq!(h.state().opening.as_ref().unwrap().path, ready);
+        let opening = h.state().opening.as_ref().unwrap();
+        assert_eq!(opening.path, ready);
+        let cancelled = opening.key;
         assert_eq!(page(&h), Some(shown));
         h.get_by_role_and_label(Role::Button, "Cancel").click();
         h.run_steps(3);
@@ -268,13 +270,23 @@ fn recent_open_keeps_the_file_page_until_a_document_arrives() {
         assert_eq!(page(&h), Some(shown), "cancelling leaves its Recent page visible");
         assert_eq!(h.state().docs_key(), docs);
 
-        page_choice(&h, "Ready recent.deckcraft").click();
+        let row = page_choice(&h, "Ready recent.deckcraft");
+        let target = row.rect().center();
+        row.click();
         h.run_steps(3);
+        let retry = h.state().opening.as_ref().unwrap_or_else(|| panic!("{shown:?} retry click at {target:?} did not queue an open"));
+        assert_eq!(retry.path, ready);
+        assert!(retry.key > cancelled, "retry owns a fresh open attempt");
         assert_eq!(page(&h), Some(shown));
-        jobs.run_all();
+        assert!(jobs.run_all() > 0, "{shown:?} retry has a worker to drain");
         h.run_steps(3);
-        assert!(h.state().opening.is_none());
-        assert_eq!(h.state().session.active().unwrap().path.as_deref(), Some(ready));
+        assert!(h.state().opening.is_none(), "{shown:?} retry result was consumed");
+        assert_eq!(
+            h.state().session.active().unwrap().path.as_deref(),
+            Some(ready),
+            "{shown:?} retry was not adopted; notices: {:?}",
+            craft::ui::runtime::toast::snapshot(&h.ctx).iter().map(|(_, card)| card.toast.message.as_str()).collect::<Vec<_>>()
+        );
         assert_eq!(h.state().session.documents().len(), docs.0 + 1);
         assert_eq!(page(&h), None, "adoption closes File through its changed document key");
     }
