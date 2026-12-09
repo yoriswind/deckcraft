@@ -270,7 +270,12 @@ fn recent_open_keeps_the_file_page_until_a_document_arrives() {
         assert_eq!(page(&h), Some(shown), "cancelling leaves its Recent page visible");
         assert_eq!(h.state().docs_key(), docs);
 
-        let row = page_choice(&h, "Ready recent.deckcraft");
+        // The status above Recent also names this file after Cancel.
+        let view = h.get_by_role_and_label(Role::Group, "File view");
+        let row = view
+            .query_all_by_label_contains("Ready recent.deckcraft")
+            .find(|node| node.accesskit_node().role() == Role::ListItem)
+            .expect("Ready recent file row");
         let target = row.rect().center();
         row.click();
         h.run_steps(3);
