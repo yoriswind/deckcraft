@@ -166,15 +166,19 @@ fn recent_empty(query: &str) -> String {
     }
 }
 
-/// Applies Recent-list actions; whether a presentation was opened, so the caller can close
-/// the File view through its outcome instead of having the page restore it (#2661).
+/// Applies Recent-list actions and reports an already-open presentation coming forward.
+/// A queued read leaves File open until the document changes.
 fn recent_actions(app: &mut SlideApp, actions: Vec<StartAction>) -> bool {
-    let mut opened = false;
+    let mut activated = false;
     for action in actions {
         match action {
             StartAction::OpenRecent(path) => {
-                opened = true;
-                app.open_path_in_background(&path.to_string_lossy());
+                let path = path.to_string_lossy();
+                if app.show_if_open(&path) {
+                    activated = true;
+                } else {
+                    app.open_path_in_background(&path);
+                }
             }
             StartAction::RemoveRecent(path) => {
                 let _ = app.run("app.forgetRecent", json!({"path": path.to_string_lossy()}));
@@ -188,7 +192,7 @@ fn recent_actions(app: &mut SlideApp, actions: Vec<StartAction>) -> bool {
             _ => {}
         }
     }
-    opened
+    activated
 }
 
 /// Home is also the start screen when no presentation is open.

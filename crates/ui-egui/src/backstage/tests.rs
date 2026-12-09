@@ -187,7 +187,7 @@ fn open_lists_recent_files_and_opens_one() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #2661: choosing the already-active presentation from Recent on the rendered Home page
+/// #2661: choosing the already-active presentation from Recent on either rendered File page
 /// brings it forward: the File view closes (it is not restored by the page's close handling)
 /// even though neither the document count nor the active document changed.
 #[test]
@@ -199,15 +199,85 @@ fn recent_row_for_the_active_presentation_closes_the_file_view() {
     let files = Arc::new(ScriptedFiles::new().with_file(&path, std::fs::read(&path).unwrap()));
     let mut h = harness(session, files);
     h.state_mut().ui.recent = vec![path.clone()];
-    h.state_mut().run("app.backstage", json!({"page": "home"})).unwrap();
-    h.run_steps(3);
-    assert!(h.state().backstage_open());
-    page_choice(&h, "Quarterly review.pptx").click();
-    h.run_steps(3);
-    assert!(!h.state().backstage_open(), "the active presentation comes forward out of the File view");
-    assert_eq!(h.state().session.documents().len(), 1, "no second copy");
-    assert!(h.state().fresh_status().is_some_and(|m| m.ends_with("is already open")));
+    for shown in [Page::Home, Page::Open] {
+        h.state_mut().run("app.backstage", json!({"page": shown.id()})).unwrap();
+        h.run_steps(3);
+        assert_eq!(page(&h), Some(shown));
+        page_choice(&h, "Quarterly review.pptx").click();
+        h.run_steps(3);
+        assert!(!h.state().backstage_open(), "the active presentation comes forward out of the File view");
+        assert_eq!(h.state().session.documents().len(), 1, "no second copy");
+        assert!(h.state().opening.is_none(), "the active presentation is not reread");
+        assert!(h.state().fresh_status().is_some_and(|m| m.ends_with("is already open")));
+    }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn recent_open_keeps_the_file_page_until_a_document_arrives() {
+    use craft::host::{AppInfo, Host, ManualJobs};
+
+    let missing = "/decks/Missing recent.deckcraft";
+    let ready = "/decks/Ready recent.deckcraft";
+    let deck = Session::with_new();
+    let bytes = deckcraft_engine::cmd::file::save_bytes(&deck.active().unwrap().doc, "deckcraft").unwrap();
+    for shown in [Page::Home, Page::Open] {
+        let files = Arc::new(ScriptedFiles::new().with_file(ready, bytes.clone()));
+        let jobs = Arc::new(ManualJobs::new());
+        let mut h = crate::test_harness::harness_with(
+            Session::with_new(),
+            Services::default(),
+            Harness::builder().with_size(egui::vec2(1400.0, 900.0)).with_step_dt(1.0 / 60.0),
+            |platform| {
+                let app = AppInfo { id: "deckcraft", name: crate::flavor::app_name(), version: crate::flavor::version() };
+                platform.host = Host::builder(app).files(files).jobs(jobs.clone()).build();
+            },
+        );
+        h.state_mut().ui.recent = vec![missing.into(), ready.into()];
+        h.state_mut().run("app.backstage", json!({"page": shown.id()})).unwrap();
+        h.run_steps(3);
+        let docs = h.state().docs_key();
+
+        page_choice(&h, "Missing recent.deckcraft").click();
+        h.run_steps(3);
+        assert_eq!(h.state().opening.as_ref().unwrap().path, missing);
+        assert_eq!(page(&h), Some(shown), "a queued open leaves its Recent page visible");
+        jobs.run_all();
+        h.run_steps(3);
+        assert!(h.state().opening.is_none());
+        assert_eq!(page(&h), Some(shown), "a failed read leaves its Recent page visible");
+        assert_eq!(h.state().docs_key(), docs);
+        assert!(craft::ui::runtime::toast::snapshot(&h.ctx).iter().any(|(_, card)| {
+            card.toast.message.as_str().contains("Missing recent.deckcraft")
+                || card.toast.title.as_ref().is_some_and(|title| title.as_str().contains("Missing recent.deckcraft"))
+        }));
+
+        page_choice(&h, "Ready recent.deckcraft").click();
+        h.run_steps(3);
+        h.state_mut().open_path_in_background(missing);
+        assert_eq!(h.state().fresh_status(), Some("Still opening Ready recent.deckcraft"));
+        assert_eq!(h.state().opening.as_ref().unwrap().path, ready);
+        assert_eq!(page(&h), Some(shown));
+        h.get_by_role_and_label(Role::Button, "Cancel").click();
+        h.run_steps(3);
+        assert!(h.state().opening.is_none());
+        assert_eq!(h.state().fresh_status(), Some("Stopped opening Ready recent.deckcraft"));
+        jobs.run_all();
+        h.run_steps(3);
+        assert_eq!(page(&h), Some(shown), "cancelling leaves its Recent page visible");
+        assert_eq!(h.state().docs_key(), docs);
+
+        page_choice(&h, "Ready recent.deckcraft").click();
+        h.run_steps(3);
+        assert_eq!(page(&h), Some(shown));
+        jobs.run_all();
+        h.run_steps(3);
+        assert!(h.state().opening.is_none());
+        assert_eq!(h.state().session.active().unwrap().path.as_deref(), Some(ready));
+        assert_eq!(h.state().session.documents().len(), docs.0 + 1);
+        assert_eq!(page(&h), None, "adoption closes File through its changed document key");
+    }
 }
 
 /// A recent row's remove button and the automation command drop only that file, and the command refuses a path that
