@@ -4,25 +4,40 @@ use crate::SlideApp;
 pub const MAX_BROWSER_RECENT_BYTES: usize = 64 * 1024 * 1024;
 
 /// A locally stored presentation in the browser's Recent list.
-#[derive(Clone)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct BrowserRecent {
     pub id: String,
     pub name: String,
+    /// Identifies the stored revision. Older snapshots acquire one on a successful promotion.
+    pub revision: Option<String>,
 }
 
 /// Result of asking the browser to reopen a recent snapshot.
 pub enum BrowserRecentOpen {
-    Found { id: String, name: String, bytes: Vec<u8> },
+    Found { entry: BrowserRecent, bytes: Vec<u8> },
     Unavailable,
+}
+
+/// A completed file transfer could not refresh Recent.
+#[derive(Clone, Copy)]
+pub enum BrowserRecentSaveWarning {
+    CopyUnavailable,
+    OlderCopyMayRemain,
 }
 
 /// Storage supplied by the standalone browser shell. Its entries are copies, never paths.
 pub trait BrowserRecents {
     fn entries(&self) -> Vec<BrowserRecent>;
-    fn remember(&self, id: Option<&str>, name: &str, bytes: &[u8]) -> Option<String>;
+    fn remember(&self, name: &str, bytes: &[u8]) -> Option<BrowserRecent>;
+    fn record_save(&self, previous: Option<&BrowserRecent>, name: &str, bytes: Option<&[u8]>) -> Option<BrowserRecent>;
+    fn save_budget(&self) -> usize {
+        MAX_BROWSER_RECENT_BYTES
+    }
+    fn take_save_warning(&self) -> Option<BrowserRecentSaveWarning>;
     fn open(&self, id: &str);
     fn touch(&self, id: &str);
     fn take_open(&self) -> Option<BrowserRecentOpen>;
+    fn discard(&self, entry: BrowserRecent);
     fn remove(&self, id: &str);
     fn clear(&self);
 }
@@ -34,7 +49,9 @@ impl SlideApp {
     }
 
     pub(crate) fn open_browser_recent(&mut self, id: &str) -> bool {
-        if let Some(index) = self.session.documents().iter().position(|doc| self.browser_recent_ids.get(&doc.uid).is_some_and(|key| key == id)) {
+        if let Some(index) =
+            self.session.documents().iter().position(|doc| self.browser_recent_entries.get(&doc.uid).is_some_and(|entry| entry.id == id))
+        {
             self.session.set_active(index);
             if let Some(recents) = &self.browser_recents {
                 recents.touch(id);
@@ -49,16 +66,27 @@ impl SlideApp {
 
     pub(crate) fn remember_browser_recent(&mut self, uid: u64, name: &str, bytes: &[u8]) {
         let Some(recents) = &self.browser_recents else { return };
-        if let Some(id) = recents.remember(self.browser_recent_ids.get(&uid).map(String::as_str), name, bytes) {
-            self.bind_browser_recent(uid, id);
+        if let Some(entry) = recents.remember(name, bytes) {
+            self.bind_browser_recent(uid, entry);
         }
     }
 
-    pub(crate) fn bind_browser_recent(&mut self, uid: u64, id: String) {
+    pub(crate) fn bind_browser_recent(&mut self, uid: u64, entry: BrowserRecent) {
         let documents = self.session.documents();
-        self.browser_recent_ids.retain(|uid, _| documents.iter().any(|doc| doc.uid == *uid));
+        self.browser_recent_entries.retain(|uid, _| documents.iter().any(|doc| doc.uid == *uid));
         if documents.iter().any(|doc| doc.uid == uid) {
-            self.browser_recent_ids.insert(uid, id);
+            self.browser_recent_entries.insert(uid, entry);
+        }
+    }
+
+    pub(crate) fn notify_browser_recent_save_warning(&mut self) {
+        let warning = self.browser_recents.as_ref().and_then(|recents| recents.take_save_warning());
+        match warning {
+            Some(BrowserRecentSaveWarning::CopyUnavailable) => self.notify(tl!("The browser could not keep this save in Recent.")),
+            Some(BrowserRecentSaveWarning::OlderCopyMayRemain) => {
+                self.notify(tl!("The browser could not replace or remove the older Recent copy. It may reappear when you reload."));
+            }
+            None => {}
         }
     }
 }
@@ -78,7 +106,7 @@ mod tests {
     use egui_kittest::kittest::{NodeT as _, Queryable};
     use serde_json::json;
 
-    use super::{BrowserRecent, BrowserRecentOpen, BrowserRecents};
+    use super::{BrowserRecent, BrowserRecentOpen, BrowserRecentSaveWarning, BrowserRecents, MAX_BROWSER_RECENT_BYTES};
     use crate::{Services, SlideApp};
 
     #[derive(Clone, Default)]
@@ -88,8 +116,25 @@ mod tests {
     struct Storage {
         rows: Vec<(BrowserRecent, Vec<u8>)>,
         reject_writes: bool,
+        limit: Option<usize>,
+        warning: Option<BrowserRecentSaveWarning>,
         next: usize,
         opened: Option<BrowserRecentOpen>,
+    }
+
+    impl MemoryRecents {
+        fn store(&self, previous: Option<&BrowserRecent>, name: &str, bytes: &[u8]) -> Option<BrowserRecent> {
+            let mut state = self.0.borrow_mut();
+            if state.reject_writes {
+                return None;
+            }
+            state.next += 1;
+            let id = previous.map_or_else(|| state.next.to_string(), |entry| entry.id.clone());
+            let entry = BrowserRecent { id, name: name.into(), revision: Some(state.next.to_string()) };
+            state.rows.retain(|(row, _)| row.id != entry.id);
+            state.rows.insert(0, (entry.clone(), bytes.to_vec()));
+            Some(entry)
+        }
     }
 
     impl BrowserRecents for MemoryRecents {
@@ -97,30 +142,37 @@ mod tests {
             self.0.borrow().rows.iter().map(|(entry, _)| entry.clone()).collect()
         }
 
-        fn remember(&self, id: Option<&str>, name: &str, bytes: &[u8]) -> Option<String> {
-            let mut state = self.0.borrow_mut();
-            if state.reject_writes {
-                return None;
+        fn remember(&self, name: &str, bytes: &[u8]) -> Option<BrowserRecent> {
+            self.store(None, name, bytes)
+        }
+
+        fn record_save(&self, previous: Option<&BrowserRecent>, name: &str, bytes: Option<&[u8]>) -> Option<BrowserRecent> {
+            let result = bytes.and_then(|bytes| self.store(previous, name, bytes));
+            if result.is_none() {
+                if let Some(entry) = previous {
+                    self.discard(entry.clone());
+                }
+                self.0.borrow_mut().warning = Some(BrowserRecentSaveWarning::CopyUnavailable);
             }
-            let id = id.map_or_else(
-                || {
-                    state.next += 1;
-                    state.next.to_string()
-                },
-                str::to_owned,
-            );
-            state.rows.retain(|(entry, _)| entry.id != id);
-            state.rows.insert(0, (BrowserRecent { id: id.clone(), name: name.into() }, bytes.to_vec()));
-            Some(id)
+            result
+        }
+
+        fn save_budget(&self) -> usize {
+            self.0.borrow().limit.unwrap_or(MAX_BROWSER_RECENT_BYTES)
+        }
+
+        fn take_save_warning(&self) -> Option<BrowserRecentSaveWarning> {
+            self.0.borrow_mut().warning.take()
         }
 
         fn open(&self, id: &str) {
+            self.touch(id);
             let mut state = self.0.borrow_mut();
-            state.opened = state.rows.iter().find(|(entry, _)| entry.id == id).map(|(entry, bytes)| BrowserRecentOpen::Found {
-                id: entry.id.clone(),
-                name: entry.name.clone(),
-                bytes: bytes.clone(),
-            });
+            state.opened = state
+                .rows
+                .iter()
+                .find(|(entry, _)| entry.id == id)
+                .map(|(entry, bytes)| BrowserRecentOpen::Found { entry: entry.clone(), bytes: bytes.clone() });
         }
 
         fn touch(&self, id: &str) {
@@ -132,6 +184,10 @@ mod tests {
 
         fn take_open(&self) -> Option<BrowserRecentOpen> {
             self.0.borrow_mut().opened.take()
+        }
+
+        fn discard(&self, entry: BrowserRecent) {
+            self.0.borrow_mut().rows.retain(|(row, _)| *row != entry);
         }
 
         fn remove(&self, id: &str) {
@@ -284,8 +340,8 @@ mod tests {
         let app = h.state_mut();
         let original = app.session.active().unwrap().doc.clone();
         let bytes = save_bytes(&original, "deckcraft").unwrap();
-        let first = recents.remember(None, "First.deckcraft", &bytes).unwrap();
-        let second = recents.remember(None, "Second.deckcraft", &bytes).unwrap();
+        let first = recents.remember("First.deckcraft", &bytes).unwrap().id;
+        let second = recents.remember("Second.deckcraft", &bytes).unwrap().id;
 
         assert!(!app.open_browser_recent(&first));
         h.run_steps(3);
@@ -323,12 +379,75 @@ mod tests {
         assert!(recents.entries().is_empty());
     }
 
+    fn competing_saves(h: &mut egui_kittest::Harness<'_, SlideApp>, files: &ScriptedFiles, recents: &MemoryRecents) -> (u64, BrowserRecent, Vec<u8>) {
+        let app = h.state_mut();
+        let start = save_bytes(&app.session.active().unwrap().doc, "deckcraft").unwrap();
+        let mut docs = Vec::new();
+        for name in ["First.deckcraft", "Second.deckcraft"] {
+            app.pick_and_open();
+            answer(app, files, Picked::Contents(vec![(name.into(), start.clone())]));
+            app.session.execute("slide.new", &json!({})).unwrap();
+            let doc = app.session.active().unwrap();
+            docs.push((doc.uid, save_bytes(&doc.doc, "deckcraft").unwrap().len()));
+        }
+        let (first, a) = docs[0];
+        let (second, b) = docs[1];
+        recents.0.borrow_mut().limit = Some(a.max(b) + a.min(b) / 2);
+        let previous = recents.entries()[0].clone();
+        let prior_bytes = recents.0.borrow().rows[0].1.clone();
+        app.save_document(first);
+        let first_ticket = app.pending_files.last().unwrap().ticket;
+        app.save_document(second);
+        // Release the first buffer before the second answer. The second had already skipped retention.
+        files.answer_to(first_ticket, Picked::Downloaded("First.deckcraft".into()));
+        app.take_file_answers();
+        (second, previous, prior_bytes)
+    }
+
+    #[test]
+    fn browser_recent_invalidates_only_the_unretained_successful_save() {
+        let recents = MemoryRecents::default();
+        let (mut h, files) = setup(&recents);
+        let (uid, previous, _) = competing_saves(&mut h, &files, &recents);
+        let app = h.state_mut();
+        let saved_slides = app.session.active().unwrap().doc.slides.len();
+        app.session.execute("slide.new", &json!({})).unwrap();
+        let target = std::path::Path::new("Second-saved.deckcraft");
+        answer(app, &files, Picked::Saved { path: target.into(), file_type: None });
+
+        let active = app.session.active().unwrap();
+        assert_eq!(active.uid, uid);
+        assert!(active.is_dirty());
+        assert_eq!(active.path.as_deref(), target.to_str());
+        let written = files.file(target).unwrap();
+        assert_eq!(loaded_file("Second-saved.deckcraft", &written).unwrap().doc.slides.len(), saved_slides);
+        assert!(!recents.entries().contains(&previous));
+        assert_eq!(recents.entries()[0].name, "First.deckcraft");
+        assert!(matches!(recents.take_save_warning(), Some(BrowserRecentSaveWarning::CopyUnavailable)));
+    }
+
+    #[test]
+    fn browser_recent_keeps_the_previous_revision_when_an_unretained_save_fails_or_is_cancelled() {
+        for picked in [Picked::Cancelled, Picked::Failed("Save rejected".into())] {
+            let recents = MemoryRecents::default();
+            let (mut h, files) = setup(&recents);
+            let (uid, previous, bytes) = competing_saves(&mut h, &files, &recents);
+            let app = h.state_mut();
+            answer(app, &files, picked);
+            assert_eq!(app.session.active().unwrap().uid, uid);
+            assert!(app.session.active().unwrap().is_dirty());
+            assert!(app.session.active().unwrap().path.is_none());
+            assert!(recents.0.borrow().rows.iter().any(|(entry, stored)| *entry == previous && *stored == bytes));
+            assert!(recents.take_save_warning().is_none());
+        }
+    }
+
     #[test]
     fn browser_recent_removes_one_copy_and_clears_the_rest() {
         let recents = MemoryRecents::default();
         let (mut h, _) = setup(&recents);
-        recents.remember(None, "Keep.deckcraft", b"keep");
-        recents.remember(None, "Remove.deckcraft", b"remove");
+        recents.remember("Keep.deckcraft", b"keep");
+        recents.remember("Remove.deckcraft", b"remove");
         h.state_mut().run("app.backstage", json!({"page": "open"})).unwrap();
         h.run_steps(3);
         h.get_by_role_and_label(Role::Button, "Remove Remove.deckcraft from Recent").click();

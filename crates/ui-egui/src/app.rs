@@ -209,7 +209,7 @@ impl SlideApp {
             sorter: Default::default(),
             recent_checked: HashMap::new(),
             browser_recents: None,
-            browser_recent_ids: HashMap::new(),
+            browser_recent_entries: HashMap::new(),
             pending_files: Vec::new(),
             host_start: None,
             store,
@@ -414,6 +414,7 @@ impl SlideApp {
             updates_ui::tick(self, ctx);
             self.take_file_answers();
             self.poll_browser_recent();
+            self.notify_browser_recent_save_warning();
         }
         // AutoRecover writes the app's own folder, also while an agent's input is handled.
         deckcraft_engine::file_access::unconfined(|| self.autosave_if_due(ctx));

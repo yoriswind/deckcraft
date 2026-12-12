@@ -8,7 +8,7 @@ use deckcraft_engine::cmd::file::{WRITABLE_EXTENSIONS, format_for_path, mark_sav
 use deckcraft_model::Presentation;
 
 use super::{FilePlace, FilePurpose, FileTarget, LocatedPlace, RECENT_MAX, SlideApp, Target, UiRequest, Value, ViewMode, json, media};
-use crate::{BrowserRecentOpen, MAX_BROWSER_RECENT_BYTES, PendingFile};
+use crate::{BrowserRecent, BrowserRecentOpen, MAX_BROWSER_RECENT_BYTES, PendingFile};
 
 /// The operation retained until its picker answers.
 #[derive(Clone)]
@@ -68,6 +68,7 @@ impl SaveSource {
 
 struct SaveBatch {
     uid: u64,
+    previous_recent: Option<BrowserRecent>,
     remaining: usize,
     outcome: SaveOutcome,
     instance: Option<Arc<()>>,
@@ -827,15 +828,12 @@ impl SlideApp {
     pub(super) fn poll_browser_recent(&mut self) {
         let Some(open) = self.browser_recents.as_ref().and_then(|recents| recents.take_open()) else { return };
         match open {
-            BrowserRecentOpen::Found { id, name, bytes } => {
-                if let Some(uid) = self.open_browser_presentation(&name, &bytes) {
-                    if let Some(recents) = &self.browser_recents {
-                        recents.touch(&id);
-                    }
-                    self.bind_browser_recent(uid, id);
+            BrowserRecentOpen::Found { entry, bytes } => {
+                if let Some(uid) = self.open_browser_presentation(&entry.name, &bytes) {
+                    self.bind_browser_recent(uid, entry);
                     self.close_backstage();
                 } else if let Some(recents) = &self.browser_recents {
-                    recents.remove(&id);
+                    recents.discard(entry);
                 }
             }
             BrowserRecentOpen::Unavailable => self.notify(crate::tl!("The browser copy could not be opened.")),
@@ -928,7 +926,14 @@ impl SlideApp {
         if !self.host.files().browser_saves()
             && let Some(path) = own.as_ref()
         {
-            let batch = Rc::new(RefCell::new(SaveBatch { uid, remaining: 1, outcome: SaveOutcome::Saved, instance: None, deferred: false }));
+            let batch = Rc::new(RefCell::new(SaveBatch {
+                uid,
+                previous_recent: None,
+                remaining: 1,
+                outcome: SaveOutcome::Saved,
+                instance: None,
+                deferred: false,
+            }));
             let transfer = SaveTransfer {
                 source: SaveSource::Document(snapshot),
                 files: vec![(name, bytes)],
@@ -987,6 +992,7 @@ impl SlideApp {
         let browser = self.host.files().browser_saves();
         let batch = Rc::new(RefCell::new(SaveBatch {
             uid,
+            previous_recent: self.browser_recent_entries.get(&uid).filter(|_| source.document_snapshot().is_some()).cloned(),
             remaining: if browser { files.len() } else { 1 },
             outcome: SaveOutcome::Saved,
             instance,
@@ -1045,10 +1051,9 @@ impl SlideApp {
     }
 
     fn browser_save_budget(&self, source: &SaveSource) -> usize {
-        if self.browser_recents.is_none() || !source.records_browser_copy() {
-            return 0;
-        }
-        self.pending_files.iter().fold(MAX_BROWSER_RECENT_BYTES, |budget, pending| match &pending.operation {
+        let Some(recents) = self.browser_recents.as_ref().filter(|_| source.records_browser_copy()) else { return 0 };
+        let limit = recents.save_budget().min(MAX_BROWSER_RECENT_BYTES);
+        self.pending_files.iter().fold(limit, |budget, pending| match &pending.operation {
             FileOperation::Save(save) if !save.write_on_answer => {
                 save.files.iter().fold(budget, |remaining, (_, bytes)| remaining.saturating_sub(bytes.len()))
             }
@@ -1057,18 +1062,16 @@ impl SlideApp {
     }
 
     fn remember_browser_save(&mut self, transfer: &SaveTransfer, name: &str) {
-        // Browser transfers retain the output bytes separately from document save bookkeeping.
-        let Some((_, bytes)) = transfer.files.first().filter(|(_, bytes)| !bytes.is_empty() && !transfer.write_on_answer) else {
+        let Some(recents) = self.browser_recents.as_ref().filter(|_| !transfer.write_on_answer && transfer.source.records_browser_copy()) else {
             return;
         };
-        match &transfer.source {
-            SaveSource::Document(_) => self.remember_browser_recent(transfer.batch.borrow().uid, name, bytes),
-            SaveSource::PresentationCopy => {
-                if let Some(recents) = &self.browser_recents {
-                    recents.remember(None, name, bytes);
-                }
-            }
-            SaveSource::Outline(_) | SaveSource::Copy => {}
+        let bytes = transfer.files.first().map(|(_, bytes)| bytes.as_slice()).filter(|bytes| !bytes.is_empty());
+        let batch = transfer.batch.borrow();
+        let entry = recents.record_save(batch.previous_recent.as_ref(), name, bytes);
+        if transfer.source.document_snapshot().is_some()
+            && let Some(entry) = entry
+        {
+            self.bind_browser_recent(batch.uid, entry);
         }
     }
 
