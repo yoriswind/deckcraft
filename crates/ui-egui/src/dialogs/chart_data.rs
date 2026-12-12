@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 use craft::i18n::Word;
 use craft::table::ui::grid::{CellAt, CellGrid, GridEdit, GridModel, GridOutput, GridState, LineIndex};
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, PaintUi, Show as _, ShowContainer as _, clicked};
+use craft::ui::contract::{Bind, PaintUi, Props as _, Show as _, ShowContainer as _, clicked};
 use craft::ui::dialog::DialogHost;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind, ParamLayout, ParamResult};
@@ -14,6 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 const GRID_DRAFT: &str = "gridDraft";
+const GRID_REVISION: &str = "gridRevision";
 
 fn grid_value(fields: &DialogFields) -> Result<Vec<Vec<String>>, String> {
     fields
@@ -23,10 +24,24 @@ fn grid_value(fields: &DialogFields) -> Result<Vec<Vec<String>>, String> {
         .ok_or_else(|| "Chart data must be rows of text cells".to_owned())
 }
 
+fn replace_grid(fields: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    if !value.as_array().is_some_and(|rows| rows.iter().all(|row| row.as_array().is_some_and(|cells| cells.iter().all(Value::is_string)))) {
+        return Err("Chart data must be rows of text cells".to_owned());
+    }
+    let revision = fields.int(GRID_REVISION).unwrap_or_default().wrapping_add(1);
+    // Confirmation can run before the next draw. Invalidate both the submitted draft
+    // and the widget that owns it, even when the replacement cells are unchanged.
+    fields.remove(GRID_DRAFT);
+    fields.set(GRID_REVISION, FieldValue::Int(revision));
+    fields.set(key, FieldValue::Json(value));
+    Ok(())
+}
+
 #[derive(Default)]
 struct ChartGridEditor {
     grid: GridState,
     editing_cell: Option<CellAt<u32>>,
+    revision: i64,
 }
 
 impl ChartGridEditor {
@@ -146,9 +161,18 @@ pub(crate) fn open(app: &crate::SlideApp, ctx: &egui::Context, _params: &Value) 
                 let mut model = ChartGrid::new(cells, &Env::of(ui));
                 let mut changed = false;
                 let mut editor = editor.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let revision = fields.int(GRID_REVISION).unwrap_or_default();
+                if editor.revision != revision {
+                    editor.editing_cell = None;
+                    editor.revision = revision;
+                }
                 let lead_before = editor.grid.selection.active().copied();
                 // Every row shows, as the dialog's other rows do; the dialog's body scrolls a long sheet.
-                let out = CellGrid::new(Word::plain("Chart data"), &model, &mut editor.grid).headings(false).natural_height(true).show_sheet(ui);
+                let out = CellGrid::new(Word::plain("Chart data"), &model, &mut editor.grid)
+                    .id_salt(("chart-data-grid", revision))
+                    .headings(false)
+                    .natural_height(true)
+                    .show_sheet(ui);
                 if let Some(edit) = &out.committed
                     && let Some(cell) = model.cells.get_mut(edit.cell.row as usize).and_then(|row| row.get_mut(edit.cell.column as usize))
                 {
@@ -176,6 +200,7 @@ pub(crate) fn open(app: &crate::SlideApp, ctx: &egui::Context, _params: &Value) 
             })
             .output
     })
+    .on_set(replace_grid)
     .full_width();
     // The rows are built on each pass, so their translated labels follow a language switch.
     HostedParamDialog::new(ctx, "chartData", fields, move |fields| {

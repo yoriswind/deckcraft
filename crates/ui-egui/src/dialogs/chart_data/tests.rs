@@ -1,15 +1,20 @@
 //! Chart Data uses the real grid editor and the hosted dialog footer.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use craft::ui::patterns::form_dialogs::{FieldValue, HostedParamDialog};
+use craft::ui::runtime::env::WindowKey;
+use craft::ui::shell::WindowDialogs;
 use deckcraft_engine::Session;
 use deckcraft_engine::cmd::file::{loaded_file, save_bytes};
 use deckcraft_model::{Presentation, ShapeKind};
 use egui::accesskit::Role;
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::{Services, SlideApp};
+
+use super::GRID_DRAFT;
 
 const ORIGINAL: [Option<f64>; 3] = [Some(50.5), Some(30.2), Some(19.3)];
 
@@ -59,10 +64,30 @@ fn open(h: &mut Harness<'_, SlideApp>) {
 }
 
 fn draft(h: &mut Harness<'_, SlideApp>, old: &str, text: &str) {
-    h.get_by_role_and_label(Role::Dialog, "Chart Data").get_by_label(old).click();
+    h.get_by_role_and_label(Role::Dialog, "Chart Data").get_by_role_and_label(Role::GridCell, old).click();
     h.run_steps(2);
     h.input_mut().events.push(egui::Event::Text(text.into()));
     h.run_steps(2);
+}
+
+fn staged_draft(h: &Harness<'_, SlideApp>) -> Option<Value> {
+    WindowDialogs::of(&h.ctx, &WindowKey::main()).with(|host| {
+        let id = host.stack().top().unwrap();
+        let dialog = host.get_mut_by_id::<HostedParamDialog>(id).unwrap();
+        match dialog.fields().get(GRID_DRAFT) {
+            Some(FieldValue::Json(value)) => Some(value.clone()),
+            _ => None,
+        }
+    })
+}
+
+fn dialog_command(h: &mut Harness<'_, SlideApp>, method: &str, params: Value) -> Result<Value, String> {
+    let ctx = h.ctx.clone();
+    crate::dialogs::control(h.state_mut(), &ctx, method, &params).unwrap()
+}
+
+fn grid(first: &str) -> Value {
+    json!([["", "Q1"], ["Juniper", first], ["Alder", "30.2"], ["Cypress", "19.3"]])
 }
 
 fn press(h: &mut Harness<'_, SlideApp>, button: &str) {
@@ -111,22 +136,21 @@ fn chart_data_ok_matches_enter_for_valid_and_invalid_drafts() {
 
 #[test]
 fn chart_data_cancel_escape_and_untouched_ok_keep_the_original_values() {
-    let mut h = harness();
-    open(&mut h);
-    draft(&mut h, "50.5", "50.57");
-    press(&mut h, "Cancel");
-    assert_eq!(active_values(&h), ORIGINAL);
-
-    open(&mut h);
-    draft(&mut h, "50.5", "70");
-    h.key_press(egui::Key::Escape);
-    h.run_steps(2);
-    press(&mut h, "OK");
-    assert_eq!(active_values(&h), ORIGINAL);
-
-    open(&mut h);
-    press(&mut h, "OK");
-    assert_eq!(active_values(&h), ORIGINAL);
+    for (edit, escape, button) in [(true, false, "Cancel"), (true, true, "OK"), (false, false, "OK")] {
+        let mut h = harness();
+        open(&mut h);
+        if edit {
+            draft(&mut h, "50.5", "50.57");
+            assert_eq!(staged_draft(&h), Some(json!({"row": 1, "column": 1, "text": "50.57"})));
+        }
+        if escape {
+            h.key_press(egui::Key::Escape);
+            h.run_steps(2);
+            assert_eq!(staged_draft(&h), None);
+        }
+        press(&mut h, button);
+        assert_eq!(active_values(&h), ORIGINAL);
+    }
 }
 
 #[test]
@@ -137,4 +161,49 @@ fn chart_data_selection_change_keeps_each_edit_with_its_cell() {
     draft(&mut h, "30.2", "30.27");
     press(&mut h, "OK");
     assert_eq!(active_values(&h), [Some(50.57), Some(30.27), ORIGINAL[2]]);
+}
+
+#[test]
+fn chart_data_automation_replaces_a_draft_before_confirm_and_after_repaint() {
+    for (replacement, expected) in [("99", 99.0), ("50.5", 50.5)] {
+        for repaint in [false, true] {
+            let mut h = harness();
+            open(&mut h);
+            draft(&mut h, "50.5", "50.57");
+            assert!(staged_draft(&h).is_some());
+            dialog_command(&mut h, "ui.dialog.set", json!({"dialog": "top", "field": "grid", "value": grid(replacement)})).unwrap();
+            assert_eq!(staged_draft(&h), None);
+            if repaint {
+                h.run_steps(3);
+                assert_eq!(staged_draft(&h), None);
+            }
+            assert_eq!(active_values(&h), ORIGINAL);
+            dialog_command(&mut h, "ui.dialog.confirm", json!({"dialog": "top"})).unwrap();
+            h.run_steps(3);
+            assert!(!crate::dialogs::open_keys(&h.ctx).iter().any(|key| key == "chartData"));
+            assert_eq!(active_values(&h), [Some(expected), ORIGINAL[1], ORIGINAL[2]]);
+        }
+    }
+}
+
+#[test]
+fn chart_data_automation_refusal_keeps_the_draft_and_cancel_discards_the_replacement() {
+    let mut h = harness();
+    open(&mut h);
+    draft(&mut h, "50.5", "50.57");
+    let draft_before = staged_draft(&h);
+    assert!(draft_before.is_some());
+    assert!(dialog_command(&mut h, "ui.dialog.set", json!({"dialog": "top", "field": "grid", "value": "invalid"})).is_err());
+    let mixed = json!({"dialog": "top", "fields": [{"field": "grid", "value": grid("99")}, {"field": "hint", "value": "unrelated"}]});
+    assert!(dialog_command(&mut h, "ui.dialog.set", mixed).is_err());
+    assert_eq!(staged_draft(&h), draft_before);
+    press(&mut h, "OK");
+    assert_eq!(active_values(&h), [Some(50.57), ORIGINAL[1], ORIGINAL[2]]);
+
+    let mut h = harness();
+    open(&mut h);
+    draft(&mut h, "50.5", "50.57");
+    dialog_command(&mut h, "ui.dialog.set", json!({"dialog": "top", "field": "grid", "value": grid("99")})).unwrap();
+    press(&mut h, "Cancel");
+    assert_eq!(active_values(&h), ORIGINAL);
 }
