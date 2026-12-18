@@ -30,6 +30,21 @@ use egui::{Rect, Ui, UiBuilder};
 use serde_json::json;
 use std::sync::Arc;
 
+#[cfg(test)]
+std::thread_local! {
+    static TRACE_MEDIA_CONTROLS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(super) fn trace_media_controls(enabled: bool) {
+    TRACE_MEDIA_CONTROLS.with(|trace| trace.set(enabled));
+}
+
+#[cfg(test)]
+fn media_control_trace_enabled() -> bool {
+    TRACE_MEDIA_CONTROLS.with(std::cell::Cell::get)
+}
+
 struct PagePass<'a> {
     doc: &'a Arc<Presentation>,
     doc_uid: u64,
@@ -434,6 +449,8 @@ fn media_controls(app: &mut SlideApp, ui: &mut Ui, show: &mut Show, doc: &Presen
     let pointer = pointer::frame(ui.ctx()).pos;
     let pointer_awake = show.pointer_awake(now);
     let pointer_moved = ui.ctx().input(|input| input.pointer.delta() != egui::Vec2::ZERO);
+    #[cfg(test)]
+    let (focused_before, clip_before) = (show.media_controls_focused, show.media_controls_clip);
     if !doc.show.show_media_controls || show.zoomed || show.zoom_arm || show.ended || show.blank.is_some() {
         show.media_controls_focus_handoff = false;
         show.media_controls_focused = false;
@@ -454,12 +471,37 @@ fn media_controls(app: &mut SlideApp, ui: &mut Ui, show: &mut Show, doc: &Presen
         } else {
             None
         };
-        if show.media_controls_focused
+        #[cfg(test)]
+        if media_control_trace_enabled() {
+            eprintln!(
+                "pass={} choose focused-before={} clip-before={:?} pointer={:?} awake={} delta={:?} bars={:?} predicted-target={:?}",
+                ui.ctx().current_pass_index(),
+                focused_before,
+                clip_before,
+                pointer,
+                pointer_awake,
+                ui.ctx().input(|input| input.pointer.delta()),
+                bars.iter().map(|(id, _, shape, bar)| (*id, *shape, *bar)).collect::<Vec<_>>(),
+                pointer_target.as_ref().map(|(id, _, rect)| (*id, *rect))
+            );
+        }
+        let pointer_leaves_selected = show.media_controls_focused
             && pointer_awake
             && pointer_moved
             && !show.media_controls_focus_handoff
-            && pointer_target.as_ref().is_none_or(|(id, _, _)| Some(*id) != show.media_controls_clip)
-        {
+            && pointer_target.as_ref().is_none_or(|(id, _, _)| Some(*id) != show.media_controls_clip);
+        #[cfg(test)]
+        if media_control_trace_enabled() && pointer_leaves_selected {
+            eprintln!(
+                "pass={} pointer-release from={:?} predicted-target={:?} pointer={:?} delta={:?}",
+                ui.ctx().current_pass_index(),
+                show.media_controls_clip,
+                pointer_target.as_ref().map(|(id, _, rect)| (*id, *rect)),
+                pointer,
+                ui.ctx().input(|input| input.pointer.delta())
+            );
+        }
+        if pointer_leaves_selected {
             show.media_controls_focused = false;
             show.media_controls_clip = None;
         }
@@ -505,10 +547,29 @@ fn media_controls(app: &mut SlideApp, ui: &mut Ui, show: &mut Show, doc: &Presen
                 show.media_controls_focused = focused;
                 show.media_controls_clip = focused.then_some(id);
             }
+            #[cfg(test)]
+            if media_control_trace_enabled() {
+                eprintln!(
+                    "pass={} target={:?} active={:?} handoff={} focus={} next={} clip={:?} kept={} reset={}",
+                    ui.ctx().current_pass_index(),
+                    id,
+                    active_ids,
+                    show.media_controls_focus_handoff,
+                    focused,
+                    next_media,
+                    show.media_controls_clip,
+                    show.media_controls_focused,
+                    if next_media { "selected-next" } else if focused { "kept-focused-target" } else { "focus-not-reported" }
+                );
+            }
         } else {
             show.media_controls_focused = false;
             show.media_controls_clip = None;
             show.media_controls_focus_handoff = false;
+            #[cfg(test)]
+            if media_control_trace_enabled() {
+                eprintln!("pass={} branch target=None after-clip=None after-focused=false reset=no-target", ui.ctx().current_pass_index());
+            }
         }
     }
     let gifs = app.media.gifs(doc_uid, doc, show.state.slide, now, &app.session.gif_paused);
@@ -574,11 +635,37 @@ fn media_bar(app: &mut SlideApp, ui: &mut Ui, doc: &Presentation, doc_uid: u64, 
     let next = craft::ui::buttons::Button::new(craft::ui::runtime::env::Word::plain("Next media")).enabled(has_other_media);
     let next = if focus_handoff { next.request_focus(craft::ui::runtime::focus::FocusRequest::Take) } else { next };
     let next = next.show(&mut child);
-    let next_media = craft::ui::contract::clicked(&next)
-        || (next.has_focus()
-            && ui.ctx().input_mut(|input| {
-                input.consume_key(egui::Modifiers::NONE, egui::Key::Enter) || input.consume_key(egui::Modifiers::NONE, egui::Key::Space)
-            }));
+    let next_clicked = craft::ui::contract::clicked(&next);
+    let next_focused = next.has_focus();
+    let keyboard_enter = !next_clicked && next_focused && ui.ctx().input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+    let keyboard_space = !next_clicked
+        && !keyboard_enter
+        && next_focused
+        && ui.ctx().input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space));
+    let next_media = next_clicked || keyboard_enter || keyboard_space;
+    #[cfg(test)]
+    if media_control_trace_enabled() {
+        eprintln!(
+            concat!(
+                "pass={} target={:?} handoff={} widget={} rect={:?} focus={} click={} enter={} space={} ",
+                "next={} egui-focus={:?} framework-focus={:?} pointer={:?} delta={:?}"
+            ),
+            ui.ctx().current_pass_index(),
+            id,
+            focus_handoff,
+            next.id,
+            next.rect,
+            next_focused,
+            next_clicked,
+            keyboard_enter,
+            keyboard_space,
+            next_media,
+            ui.ctx().memory(|memory| memory.focused()),
+            craft::ui::runtime::focus::focused_rec(ui.ctx()).map(|record| record.stop.id),
+            pointer::frame(ui.ctx()).pos,
+            ui.ctx().input(|input| input.pointer.delta())
+        );
+    }
     (result.response.has_focus() || mute.has_focus() || volume.response.has_focus() || next.has_focus(), next_media)
 }
 
