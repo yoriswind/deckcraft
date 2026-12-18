@@ -14,8 +14,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      CANDIDATE_MERGE: 08216e879ab8773f85115f1abbd3386a7a9e694c
-      CANDIDATE_TREE: 8a64683798c30faccdbb1c9a5ba54298088865ce
+      CANDIDATE_MERGE: dcded5c4bd30c3cd6aefd42ffce627cd726f91d4
+      CANDIDATE_TREE: 404cfdb70905b5bd6aed26492214851a212372c1
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@v2.22.4
@@ -25,7 +25,7 @@ jobs:
         uses: actions/checkout@v7.0.1
         with:
           repository: yoriswind/deckcraft
-          fetch-depth: 2
+          fetch-depth: 3
           ref: ${{ env.CANDIDATE_MERGE }}
           persist-credentials: false
       - name: Check out the project font pin
@@ -61,10 +61,11 @@ jobs:
           test "$(git rev-parse HEAD)" = "$CANDIDATE_MERGE"
           test "$(git rev-parse HEAD^{tree})" = "$CANDIDATE_TREE"
           parent=8749210ffbddcf67af1babebf26280107e6940b4
-          test "$(git rev-parse HEAD^)" = "$parent"
+          test "$(git rev-parse HEAD^)" = 08216e879ab8773f85115f1abbd3386a7a9e694c
+          test "$(git rev-parse HEAD^^)" = "$parent"
           source=crates/engine/src/cmd/shape/appearance.rs
           fixture=crates/engine/src/cmd/shape.rs
-          test "$(git rev-parse HEAD:"$source")" = 730f9962cef8a4b3b27e986882b915277e52e94f
+          test "$(git rev-parse HEAD:"$source")" = b30f9dab8605ea6b2f928ca44b4470ba3edcb6b5
           test "$(git rev-parse HEAD:"$fixture")" = b8e360095f7dc3150a3ff1eb732d19e250c17888
           test -z "$(git status --porcelain --untracked-files=no)"
           trap 'git restore --source=HEAD --worktree -- "$source"' EXIT
