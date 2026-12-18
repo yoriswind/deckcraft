@@ -539,15 +539,16 @@ fn focused_volume_controls_are_keyboard_reachable_without_a_pointer() {
     assert!(after > before, "keyboard adjusts the live clip gain");
     assert!(harness.query_by_label("Volume").is_some(), "keyboard focus keeps the route mounted");
 
+    harness.key_press(egui::Key::Tab);
+    harness.run_steps(1);
+    assert!(harness.query_by_label("Next media").is_some_and(|node| node.is_focused()), "Tab focuses Next media");
+
     let active_ids: Vec<_> = [id, second_id]
         .into_iter()
         .filter(|id| harness.state().media.status(*id).is_some_and(|status| status.state != deckcraft_media::PlayState::Ended))
         .collect();
-    assert_eq!(active_ids.as_slice(), &[id, second_id], "both clip IDs must be active before cycling");
-    assert_eq!(harness.state().show.as_ref().unwrap().media_controls_clip, Some(id), "the first clip is the mounted target before cycling");
-    harness.key_press(egui::Key::Tab);
-    harness.run_steps(1);
-    assert!(harness.query_by_label("Next media").is_some_and(|node| node.is_focused()), "Tab focuses Next media while the first clip is mounted and both IDs are active");
+    assert_eq!(active_ids.as_slice(), &[id, second_id], "both clips active immediately before Enter");
+    assert_eq!(harness.state().show.as_ref().unwrap().media_controls_clip, Some(id), "first clip is mounted before Enter");
     harness.key_press(egui::Key::Enter);
     harness.run_steps(1);
     assert_eq!(harness.state().show.as_ref().unwrap().state.slide, 0, "activating Next media does not advance the slideshow");
@@ -558,10 +559,10 @@ fn focused_volume_controls_are_keyboard_reachable_without_a_pointer() {
     assert_eq!(
         harness.state().show.as_ref().unwrap().media_controls_clip,
         Some(second_id),
-        "keyboard activation must select the other active clip {second_id}; active before={active_ids:?}, after={active_after:?}, button focus after input={:?}",
+        "Next media failed: active before={active_ids:?}, after={active_after:?}, focused={:?}",
         harness.query_by_label("Next media").is_some_and(|node| node.is_focused())
     );
-    assert!(harness.state().show.as_ref().unwrap().media_controls_focused, "clip change retains focus after the keyboard activation frame");
+    assert!(harness.state().show.as_ref().unwrap().media_controls_focused, "clip change retains focus");
 }
 
 #[test]
