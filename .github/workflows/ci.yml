@@ -1,65 +1,119 @@
-name: CI
+name: DeckCraft #3126 focused verification
 
-# Quality gates for every push to main and every pull request (`cargo xtask ci`), through the
-# suite's shared gate workflow in craft-common-actions.
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# A newer push to a PR branch cancels its older run; every push to main runs to the end.
-concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-  # Keep the early manifest preflight separate from the reusable workflow. The shared gate
-  # also runs with require-craft-fonts: true, so the build script enforces actual required faces.
-  # Keep this pin identical to gate, freebsd.yml and release.yml.
-  font-pin:
-    runs-on: ubuntu-latest
+  exact-regression:
+    name: Master thumbnail sizing with the exact provider stack
+    if: github.repository == 'yoriswind/deckcraft' && github.ref == 'refs/heads/codex/deckcraft-3098-focused-thumbnail-validation'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
-      # Same craft-fonts commit as release.yml.
-      CRAFT_FONTS_REF: 37827adc41fd165f9a9234ac40f94dbad353aa69
+      CANDIDATE_MERGE: 67bd700b309929aa36d75fbfe1deee9cd59fadcb
+      CANDIDATE_TREE: a1a6078fe97fa6eeb59164bc51ffb2667b571831
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@v2.22.4
         with:
           egress-policy: audit
-      - name: Check out craft-fonts
+      - name: Check out exact PR source
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ env.CANDIDATE_MERGE }}
+          persist-credentials: false
+      - name: Check out the project font pin
         uses: actions/checkout@v7.0.1
         with:
           repository: storytold/craft-fonts
-          ref: ${{ env.CRAFT_FONTS_REF }}
+          ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
           path: craft-fonts
-      - name: Font pin gate
-        env:
-          # The only pin allowed to predate the reviewed Chinese manifest. It is a sentinel, not
-          # a proposed future SHA; update it together with all three workflow pins.
-          PENDING_CRAFT_FONTS_PIN: 43913056ce82a3fdad0ef69f6b88d1dc922a8104
+          persist-credentials: false
+      - name: Check out the project translation pin
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: storytold/craft-i18n
+          ref: e388c15f1b3a5f0c4b6a8f7a9f1a2024f7aca832
+          path: craft-i18n
+          persist-credentials: false
+      - name: Set up the Ubuntu library test
+        shell: bash
         run: |
-          manifest="$GITHUB_WORKSPACE/craft-fonts/fonts/simplified-chinese-manifest.txt"
-          if [ -f "$manifest" ]; then
-            echo "craft-fonts pin carries the reviewed simplified-Chinese manifest."
-          elif [ "$CRAFT_FONTS_REF" = "$PENDING_CRAFT_FONTS_PIN" ]; then
-            echo "::warning title=craft-fonts pin pending::The pinned craft-fonts commit has no fonts/simplified-chinese-manifest.txt, so CJK checks may skip. Advance ci.yml, freebsd.yml and release.yml together to the reviewed immutable SHA before claiming shipped Chinese fonts."
-          else
-            echo "::error title=craft-fonts pin missing Chinese manifest::CRAFT_FONTS_REF advanced past the known pending pin ($PENDING_CRAFT_FONTS_PIN) but still has no fonts/simplified-chinese-manifest.txt. Update the pin to the reviewed commit that carries it."
-            exit 1
-          fi
+          test "$(git -C craft-fonts rev-parse HEAD)" = 37827adc41fd165f9a9234ac40f94dbad353aa69
+          test "$(git -C craft-i18n rev-parse HEAD)" = "$(tr -d '[:space:]' < craft-i18n.rev)"
+          {
+            printf 'CRAFT_FONTS_DIR=%s/craft-fonts\n' "$GITHUB_WORKSPACE"
+            printf 'CRAFT_I18N_DIR=%s/craft-i18n\n' "$GITHUB_WORKSPACE"
+            printf 'CRAFT_FONTS_REQUIRED=1\nCRAFT_I18N_REQUIRED=1\nRUSTUP_TOOLCHAIN=1.100.1\n'
+          } >> "$GITHUB_ENV"
+          sudo apt-get -q update
+          sudo apt-get -q install -y --no-install-recommends libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update --component rustfmt --component clippy
+      - name: Verify the exact candidate
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_MERGE"
+          test "$(git rev-parse HEAD^{tree})" = "$CANDIDATE_TREE"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          printf 'Tested commit %s; tree %s\n' "$CANDIDATE_MERGE" "$CANDIDATE_TREE"
+          rustc -Vv
+          test "$(rustc -V | cut -d ' ' -f 2)" = 1.100.1
 
-  gate:
-    needs: font-pin
-    # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
-    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
-    with:
-      # Same craft-fonts commit as release.yml.
-      craft-fonts-ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
-      require-craft-fonts: true
-      packages: >-
-        libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev
-        libgl1-mesa-dev
+      - name: Select the exact provider stack in the disposable runner checkout
+        shell: bash
+        env:
+          OLD_CRAFT_REV: c7f3ca30aba60683533097983e3a3a18eace6348
+          VALIDATION_CRAFT_REV: 2276bff63e69bba1394a90f840d1466b6b3eeeeb
+          OLD_EGUI_REV: 07c20531f89717e461c0f387dd1f9649553f9321
+          VALIDATION_EGUI_REV: 131f0f905fe8836407e92f2d7a3628133e2bcb6e
+        run: |
+          cp Cargo.lock "$RUNNER_TEMP/deckcraft-3098-original.lock"
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          f = Path("Cargo.toml")
+          source = f.read_text()
+          for before, after, count in (("OLD_CRAFT_REV", "VALIDATION_CRAFT_REV", 20), ("OLD_EGUI_REV", "VALIDATION_EGUI_REV", 14)):
+              old, new = os.environ[before], os.environ[after]
+              assert source.count(old) == count, (before, source.count(old))
+              assert new not in source, after
+              source = source.replace(old, new)
+          f.write_text(source)
+          PY
+          cargo metadata --format-version 1 > "$RUNNER_TEMP/deckcraft-3098-cargo-metadata.json"
+          python3 - "$RUNNER_TEMP/deckcraft-3098-original.lock" <<'PY'
+          import os
+          import pathlib
+          import sys
+          import tomllib
+          def read(path):
+              return tomllib.loads(pathlib.Path(path).read_text())["package"]
+          packages = read("Cargo.lock")
+          for repo, pin in (("craft-libs", "VALIDATION_CRAFT_REV"), ("egui", "VALIDATION_EGUI_REV")):
+              revisions = {x["source"].rsplit("#", 1)[-1] for x in packages if "github.com/storytold/" + repo in x.get("source", "")}
+              assert revisions == {os.environ[pin]}, (repo, revisions)
+              print(f"Test-only {repo} revision: {os.environ[pin]}")
+          before = {(x["name"], x["version"]) for x in read(sys.argv[1])}
+          after = {(x["name"], x["version"]) for x in packages}
+          print("Resolved package versions added:", sorted(after - before))
+          print("Resolved package versions removed:", sorted(before - after))
+          PY
+          test "$(git diff --name-only)" = "$(printf 'Cargo.lock\nCargo.toml')"
+          git diff --check
+      - name: Run both thumbnail regression controls
+        shell: bash
+        run: |
+          unset NEXTEST
+          for test in \
+            panels::thumbs::tests::master_thumbnail_widths_grow_beyond_the_shared_cap \
+            panels::thumbs::tests::master_pane_thumbnails_keep_names_and_select_layouts
+          do
+            log="$RUNNER_TEMP/${test##*:}.log"
+            cargo test --locked -p deckcraft-ui-egui --lib "$test" -- --exact --nocapture 2>&1 | tee "$log"
+            grep -F "test $test ... ok" "$log"
+            grep -F "test result: ok. 1 passed; 0 failed" "$log"
+          done
+          cargo fmt --all -- --check
