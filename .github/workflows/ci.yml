@@ -1,65 +1,137 @@
-name: CI
+name: DeckCraft #3076 reverted layout picture controls
 
-# Quality gates for every push to main and every pull request (`cargo xtask ci`), through the
-# suite's shared gate workflow in craft-common-actions.
 on:
   push:
-    branches: [main]
-  pull_request:
-  workflow_dispatch:
+    branches: [codex/deckcraft-3076-render-reverted-proof]
 
 permissions:
   contents: read
 
-# A newer push to a PR branch cancels its older run; every push to main runs to the end.
-concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-  # Keep the early manifest preflight separate from the reusable workflow. The shared gate
-  # also runs with require-craft-fonts: true, so the build script enforces actual required faces.
-  # Keep this pin identical to gate, freebsd.yml and release.yml.
-  font-pin:
-    runs-on: ubuntu-latest
+  layout-picture-regression:
+    name: Layout picture full-slide and Morph controls
+    if: github.repository == 'yoriswind/deckcraft' && github.ref == 'refs/heads/codex/deckcraft-3076-render-reverted-proof'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
-      # Same craft-fonts commit as release.yml.
-      CRAFT_FONTS_REF: 37827adc41fd165f9a9234ac40f94dbad353aa69
+      CANDIDATE_MERGE: 2ad430230bca85a2aeaac382ca750bd6bae961db
+      CANDIDATE_TREE: 8c15a2a05a609bd39442cad40744ef57999e5720
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@v2.22.4
         with:
           egress-policy: audit
-      - name: Check out craft-fonts
+      - name: Check out the exact tested #3076 merge
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: storytold/deckcraft
+          ref: ${{ env.CANDIDATE_MERGE }}
+          persist-credentials: false
+      - name: Check out the project font pin
         uses: actions/checkout@v7.0.1
         with:
           repository: storytold/craft-fonts
-          ref: ${{ env.CRAFT_FONTS_REF }}
+          ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
           path: craft-fonts
-      - name: Font pin gate
-        env:
-          # The only pin allowed to predate the reviewed Chinese manifest. It is a sentinel, not
-          # a proposed future SHA; update it together with all three workflow pins.
-          PENDING_CRAFT_FONTS_PIN: 43913056ce82a3fdad0ef69f6b88d1dc922a8104
+          persist-credentials: false
+      - name: Check out the project translation pin
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: storytold/craft-i18n
+          ref: e388c15f1b3a5f0c4b6a8f7a9f1a2024f7aca832
+          path: craft-i18n
+          persist-credentials: false
+      - name: Set up the Ubuntu library test
+        shell: bash
         run: |
-          manifest="$GITHUB_WORKSPACE/craft-fonts/fonts/simplified-chinese-manifest.txt"
-          if [ -f "$manifest" ]; then
-            echo "craft-fonts pin carries the reviewed simplified-Chinese manifest."
-          elif [ "$CRAFT_FONTS_REF" = "$PENDING_CRAFT_FONTS_PIN" ]; then
-            echo "::warning title=craft-fonts pin pending::The pinned craft-fonts commit has no fonts/simplified-chinese-manifest.txt, so CJK checks may skip. Advance ci.yml, freebsd.yml and release.yml together to the reviewed immutable SHA before claiming shipped Chinese fonts."
-          else
-            echo "::error title=craft-fonts pin missing Chinese manifest::CRAFT_FONTS_REF advanced past the known pending pin ($PENDING_CRAFT_FONTS_PIN) but still has no fonts/simplified-chinese-manifest.txt. Update the pin to the reviewed commit that carries it."
-            exit 1
-          fi
+          test "$(git -C craft-fonts rev-parse HEAD)" = 37827adc41fd165f9a9234ac40f94dbad353aa69
+          test "$(git -C craft-i18n rev-parse HEAD)" = "$(tr -d '[:space:]' < craft-i18n.rev)"
+          {
+            printf 'CRAFT_FONTS_DIR=%s/craft-fonts\n' "$GITHUB_WORKSPACE"
+            printf 'CRAFT_I18N_DIR=%s/craft-i18n\n' "$GITHUB_WORKSPACE"
+            printf 'CRAFT_FONTS_REQUIRED=1\nCRAFT_I18N_REQUIRED=1\nRUSTUP_TOOLCHAIN=1.100.1\n'
+          } >> "$GITHUB_ENV"
+          sudo apt-get -q update
+          sudo apt-get -q install -y --no-install-recommends libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update --component rustfmt
+      - name: Run the fixed and separately reverted rendering controls
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_MERGE"
+          test "$(git rev-parse HEAD^{tree})" = "$CANDIDATE_TREE"
+          renderer=crates/render/src/renderer.rs
+          test "$(git rev-parse HEAD:"$renderer")" = 96f6e6bfd8753f6290220a64b7c2dcb78a06ee70
+          test "$(git rev-parse HEAD:crates/render/src/tests.rs)" = 00a78914a01ffc7ae0070ecda03ceecc6327b608
+          test -z "$(git status --porcelain --untracked-files=no)"
+          trap 'git restore --source=HEAD --worktree -- "$renderer"' EXIT
+          regression='tests::picture_placeholder_split_content_keeps_empty_placeholder_out_and_retains_chart_and_table'
+          log="$RUNNER_TEMP/deckcraft-layout-picture.log"
+          unset NEXTEST
+          run_control() {
+            cargo test --locked -p deckcraft-render --lib "$regression" -- --exact --nocapture 2>&1 | tee "$log"
+          }
 
-  gate:
-    needs: font-pin
-    # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
-    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
-    with:
-      # Same craft-fonts commit as release.yml.
-      craft-fonts-ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
-      require-craft-fonts: true
-      packages: >-
-        libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev
-        libgl1-mesa-dev
+          mutate_renderer() {
+            python3 - "$renderer" "$1" <<'PY'
+          from pathlib import Path
+          import sys
+
+          path = Path(sys.argv[1])
+          source = path.read_text()
+          if sys.argv[2] == "transform":
+              original = "    resolve::parents(rctx, s).0.is_some_and(|parent| matches!(parent.kind, ShapeKind::Picture { .. }))\n"
+              replacement = (
+                  "    resolve::parents(rctx, s).0.is_some_and(|parent| {\n"
+                  "        matches!(parent.kind, ShapeKind::Picture { .. }) && s.xfrm.as_ref().is_none_or(|xfrm| parent.xfrm.as_ref() == Some(xfrm))\n"
+                  "    })\n"
+              )
+              edits = [(original, replacement)]
+          elif sys.argv[2] == "morph":
+              edits = [
+                  ("        let (show_layout_old, _) = resolve::show_master_shapes(old.0, co.layout);\n"
+                   "        let (show_layout_new, _) = resolve::show_master_shapes(new.0, cn.layout);\n", ""),
+                  ("            let show_layout = if *from_old { show_layout_old } else { show_layout_new };\n"
+                   "            if inherits_layout_picture_placeholder(s, c, show_layout, opts.edit) {\n"
+                   "                continue;\n"
+                   "            }\n", ""),
+              ]
+          else:
+              raise SystemExit("unknown comparison")
+          for original, replacement in edits:
+              if source.count(original) != 1:
+                  raise SystemExit("expected exact renderer code once")
+              source = source.replace(original, replacement, 1)
+          path.write_text(source)
+          PY
+            test "$(git diff --name-only)" = "$renderer"
+            git diff -- "$renderer"
+          }
+
+          assert_expected_failure() {
+            local variant="$1" marker="$2" status=0
+            mutate_renderer "$variant"
+            if run_control; then
+              echo "Expected the $variant comparison to reach its named failing assertion"
+              return 1
+            else
+              status="$?"
+            fi
+            test "$status" -eq 101
+            python3 - "$log" "$regression" "$marker" <<'PY'
+          from pathlib import Path
+          import sys
+
+          result = " ".join(Path(sys.argv[1]).read_text().split())
+          assert f"test {sys.argv[2]} ... FAILED" in result
+          assert "test result: FAILED. 0 passed; 1 failed" in result
+          assert sys.argv[3] in result
+          PY
+            git restore --source=HEAD --worktree -- "$renderer"
+            test -z "$(git diff --name-only)"
+          }
+
+          run_control
+          grep -F "test $regression ... ok" "$log"
+          grep -F 'test result: ok. 1 passed; 0 failed' "$log"
+          assert_expected_failure transform 'layout artwork wins over the contrasting fill'
+          assert_expected_failure morph 'Morph keeps the overlapping layout artwork'
