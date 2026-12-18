@@ -443,9 +443,12 @@ fn show_with_clip() -> (egui_kittest::Harness<'static, SlideApp>, ShapeId, Pos2)
     harness.run_steps(2);
     let doc = harness.state().session.active().unwrap().doc.clone();
     let view = harness.state().show.as_ref().unwrap().view;
-    let height = media_bar_height(&harness.ctx, &craft::ui::runtime::env::Env::of_root(&harness.ctx));
+    let env = craft::ui::runtime::env::Env::of_root(&harness.ctx);
+    let height = media_bar_height(&harness.ctx, &env);
+    let transport_height = super::media::media_controls_height(&harness.ctx, &env);
     let bar = slide_media_bars(view, &doc, 0, height, &[])[0].3;
-    let track = pos2(bar.min.x + bar.width() * 0.8, bar.center().y);
+    // Keep the seek target in the transport row now that volume controls add a second row.
+    let track = pos2(bar.min.x + bar.width() * 0.8, bar.min.y + transport_height / 2.0);
     (harness, id, track)
 }
 
@@ -488,6 +491,101 @@ fn media_controls_hide_when_pointer_is_idle() {
     assert!(harness.state().media.is_playing(id), "the click reached the clip");
     let at = harness.state().media.status(id).map_or(0.0, |s| s.position);
     assert!(at < 5.0, "the click did not seek along the timeline, position {at}");
+}
+
+fn show_with_two_live_clips() -> (egui_kittest::Harness<'static, SlideApp>, ShapeId, ShapeId) {
+    let (mut harness, id, _) = show_with_clip();
+    let second_id = ShapeId(id.0 + 1);
+    harness
+        .state_mut()
+        .session
+        .edit(|doc, _| {
+            let media = doc.add_media("second.wav", "audio/wav", silent_wav(10)).unwrap();
+            let (w, h) = (doc.slide_size.width, doc.slide_size.height);
+            std::sync::Arc::make_mut(&mut doc.slides[0]).shapes.push(deckcraft_model::Shape {
+                id: second_id,
+                xfrm: Some(deckcraft_geom::Xfrm::new(w * 0.1, h * 0.1, w * 0.2, h * 0.2)),
+                kind: deckcraft_model::ShapeKind::Media(deckcraft_model::MediaClip {
+                    media,
+                    video: true,
+                    volume: 0.75,
+                    duration_ms: 10_000,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+            Ok(())
+        })
+        .unwrap();
+    let doc = harness.state().session.active().unwrap().doc.clone();
+    let (_, _, mut clip) = crate::media::slide_media(&doc, 0).into_iter().find(|(shape, _, _)| *shape == id).expect("clip");
+    clip.volume = 0.5;
+    let (_, _, second) = crate::media::slide_media(&doc, 0).into_iter().find(|(shape, _, _)| *shape == second_id).expect("second clip");
+    let uid = harness.state().session.active().unwrap().uid;
+    harness.state_mut().media.play(uid, &doc, id, &clip, None, crate::media::Owner::Show);
+    harness.state_mut().media.play(uid, &doc, second_id, &second, None, crate::media::Owner::Show);
+    harness.event(egui::Event::PointerGone);
+    harness.run_steps(2);
+    (harness, id, second_id)
+}
+
+#[test]
+fn focused_volume_controls_are_keyboard_reachable_without_a_pointer() {
+    use egui_kittest::kittest::Queryable;
+
+    let (mut harness, id, second_id) = show_with_two_live_clips();
+    let volume = harness.query_by_label("Volume").expect("active clip exposes its volume slider without a pointer");
+    assert!(harness.query_by_label("Mute").is_some());
+
+    volume.focus();
+    harness.run_steps(1);
+    let before = harness.state().media.volume(id).expect("active voice");
+    harness.key_press(egui::Key::ArrowRight);
+    harness.run_steps(1);
+    let after = harness.state().media.volume(id).expect("active voice");
+    assert!(after > before, "keyboard adjusts the live clip gain");
+    assert!(harness.query_by_label("Volume").is_some(), "keyboard focus keeps the route mounted");
+
+    harness.key_press(egui::Key::Tab);
+    harness.run_steps(1);
+    assert!(harness.query_by_label("Next media").is_some_and(|node| node.is_focused()), "Tab reaches the next-clip control");
+    harness.key_press(egui::Key::Enter);
+    harness.run_steps(1);
+    assert_eq!(harness.state().show.as_ref().unwrap().state.slide, 0, "activating Next media does not advance the slideshow");
+    assert_eq!(harness.state().show.as_ref().unwrap().media_controls_clip, Some(second_id), "keyboard reaches the other active clip");
+    assert!(harness.state().show.as_ref().unwrap().media_controls_focused, "clip change retains keyboard focus");
+    harness.key_press(egui::Key::Tab);
+    harness.run_steps(1);
+    assert!(!harness.state().show.as_ref().unwrap().media_controls_focused, "Tab leaves the selected media controls");
+}
+
+#[test]
+fn next_media_pointer_click_selects_other_active_clip() {
+    use egui_kittest::kittest::Queryable;
+
+    let (mut harness, _, second_id) = show_with_two_live_clips();
+    harness.get_by_label("Next media").click();
+    harness.run_steps(1);
+    assert_eq!(harness.state().show.as_ref().unwrap().state.slide, 0, "pointer activation does not advance the slideshow");
+    assert_eq!(harness.state().show.as_ref().unwrap().media_controls_clip, Some(second_id), "pointer activation selects the other active clip");
+    harness.get_by_label("Next media").hover();
+    harness.run_steps(1);
+    assert!(harness.state().show.as_ref().unwrap().media_controls_focused, "pointer movement within the selected bar preserves focus");
+    harness.event(egui::Event::PointerMoved(pos2(0.0, 0.0)));
+    harness.run_steps(1);
+    assert!(!harness.state().show.as_ref().unwrap().media_controls_focused, "moving the pointer away leaves the selected bar");
+}
+
+#[test]
+fn next_media_from_an_inactive_clip_selects_the_first_active_clip() {
+    let active = [ShapeId(4001), ShapeId(4002)];
+    assert!(super::ui::has_other_active_media(&[ShapeId(4001)], ShapeId(4000)), "an inactive target can advance to the sole active clip");
+    assert!(!super::ui::has_other_active_media(&[ShapeId(4001)], ShapeId(4001)), "the only active clip is not its own next target");
+    assert_eq!(super::ui::next_active_media(&active, ShapeId(4000)), Some(ShapeId(4001)));
+    assert_eq!(super::ui::next_active_media(&active, ShapeId(4001)), Some(ShapeId(4002)));
+    assert_eq!(super::ui::next_active_media(&[ShapeId(4001)], ShapeId(4000)), Some(ShapeId(4001)));
+    assert_eq!(super::ui::next_active_media(&[ShapeId(4001)], ShapeId(4001)), None);
+    assert_eq!(super::ui::next_active_media(&[], ShapeId(4000)), None);
 }
 
 /// Two 1×1 frames (black, then white), 100 ms each.
@@ -561,6 +659,21 @@ fn gif_button_click_needs_an_awake_pointer() {
     harness.run_steps(2);
     assert!(!harness.state().session.gif_paused.contains(&id), "the hidden button is not clickable");
     assert_eq!(harness.state().show.as_ref().unwrap().state.slide, 2, "the click advanced the show");
+}
+
+#[test]
+fn gif_button_is_hidden_while_pen_is_active() {
+    use egui_kittest::kittest::Queryable;
+
+    let (mut harness, id, button) = show_with_gif();
+    harness.state_mut().show.as_mut().unwrap().pen = true;
+    harness.hover_at(button);
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Pause animated GIF").is_none(), "pen mode must not offer a clickable GIF control");
+    click_at(&mut harness, button);
+    harness.run_steps(2);
+    assert!(!harness.state().session.gif_paused.contains(&id), "the drawing press must not pause the GIF");
+    assert_eq!(harness.state().show.as_ref().unwrap().state.slide, 1, "the drawing press must not advance the show");
 }
 
 /// Presenter keys navigate once, including when the Next button has focus.

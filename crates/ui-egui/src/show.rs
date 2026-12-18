@@ -87,6 +87,12 @@ pub struct Show {
     notes_px: f32,
     timings: Vec<(usize, f64)>,
     last_move: f64,
+    /// Keep embedded media controls mounted while keyboard focus is inside them.
+    pub(crate) media_controls_focused: bool,
+    /// Keep the keyboard-operated media bar bound to the same clip as focus moves.
+    pub(crate) media_controls_clip: Option<ShapeId>,
+    /// Transfer focus to the corresponding control after moving the bar to another clip.
+    pub(crate) media_controls_focus_handoff: bool,
     /// Leftover fraction of a discrete wheel line. High-resolution and free-spin wheels send
     /// fractions of a line, so the delta accumulates here and each whole line is one slide.
     wheel_carry: f32,
@@ -244,6 +250,9 @@ impl Show {
             notes_px: NOTES_DEFAULT,
             timings: vec![],
             last_move: 0.0,
+            media_controls_focused: false,
+            media_controls_clip: None,
+            media_controls_focus_handoff: false,
             wheel_carry: 0.0,
             wheel_taken: false,
             ended: false,
