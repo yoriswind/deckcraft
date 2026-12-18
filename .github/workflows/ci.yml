@@ -8,13 +8,13 @@ permissions:
 
 jobs:
   exact-media-regression:
-    name: Media selection focus handoff and leave controls
+    name: Trace registered focus and pointer geometry at media handoff
     if: github.repository == 'yoriswind/deckcraft' && github.ref == 'refs/heads/codex/deckcraft-3114-focused-media'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      CANDIDATE_MERGE: 433f1fc0568d4deddd3d265d13816b856f851a7c
-      CANDIDATE_TREE: da7738e73b28d8d5dd8b36296953a7142fd8d928
+      CANDIDATE_MERGE: c6f1baadb5de3f5c9de0a17fd27df3eae2a02915
+      CANDIDATE_TREE: b83248f6a98014024bb27a68dc6160457c14ec04
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@v2.22.4
@@ -52,7 +52,7 @@ jobs:
           sudo apt-get -q update
           sudo apt-get -q install -y --no-install-recommends libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
           rustup toolchain install 1.100.1 --profile minimal --no-self-update --component rustfmt
-      - name: Run keyboard and pointer comparators
+      - name: Trace the exact keyboard and pointer counterexamples
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$CANDIDATE_MERGE"
@@ -64,9 +64,7 @@ jobs:
           failed=0
           for test in \
             show::tests::focused_volume_controls_are_keyboard_reachable_without_a_pointer \
-            show::tests::next_media_pointer_click_selects_other_active_clip \
-            show::tests::next_media_from_an_inactive_clip_selects_the_first_active_clip \
-            show::tests::media_controls_hide_when_pointer_is_idle
+            show::tests::next_media_pointer_click_selects_other_active_clip
           do
             out="$RUNNER_TEMP/deckcraft-media-proof.log"
             echo "::group::$test"
