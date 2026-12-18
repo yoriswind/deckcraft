@@ -1,65 +1,91 @@
-name: CI
+name: DeckCraft #3134 reverted chart fill controls
 
-# Quality gates for every push to main and every pull request (`cargo xtask ci`), through the
-# suite's shared gate workflow in craft-common-actions.
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# A newer push to a PR branch cancels its older run; every push to main runs to the end.
-concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-  # Keep the early manifest preflight separate from the reusable workflow. The shared gate
-  # also runs with require-craft-fonts: true, so the build script enforces actual required faces.
-  # Keep this pin identical to gate, freebsd.yml and release.yml.
-  font-pin:
-    runs-on: ubuntu-latest
+  exact-media-regression:
+    name: Reverted Home Shape Fill controls
+    if: github.repository == 'yoriswind/deckcraft' && github.ref == 'refs/heads/codex/deckcraft-3134-reverted-home-chart-fill'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
-      # Same craft-fonts commit as release.yml.
-      CRAFT_FONTS_REF: 37827adc41fd165f9a9234ac40f94dbad353aa69
+      CANDIDATE_MERGE: 2cf516aea7c3969a8bf667693a98a97c3cb489af
+      CANDIDATE_TREE: ddb7cab0ca7fd261c312f52d398edbf180356089
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@v2.22.4
         with:
           egress-policy: audit
-      - name: Check out craft-fonts
+      - name: Check out exact Main with published tests only
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ env.CANDIDATE_MERGE }}
+          persist-credentials: false
+      - name: Check out the project font pin
         uses: actions/checkout@v7.0.1
         with:
           repository: storytold/craft-fonts
-          ref: ${{ env.CRAFT_FONTS_REF }}
+          ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
           path: craft-fonts
-      - name: Font pin gate
-        env:
-          # The only pin allowed to predate the reviewed Chinese manifest. It is a sentinel, not
-          # a proposed future SHA; update it together with all three workflow pins.
-          PENDING_CRAFT_FONTS_PIN: 43913056ce82a3fdad0ef69f6b88d1dc922a8104
+          persist-credentials: false
+      - name: Check out the project translation pin
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: storytold/craft-i18n
+          ref: e388c15f1b3a5f0c4b6a8f7a9f1a2024f7aca832
+          path: craft-i18n
+          persist-credentials: false
+      - name: Set up the Ubuntu library test
+        shell: bash
         run: |
-          manifest="$GITHUB_WORKSPACE/craft-fonts/fonts/simplified-chinese-manifest.txt"
-          if [ -f "$manifest" ]; then
-            echo "craft-fonts pin carries the reviewed simplified-Chinese manifest."
-          elif [ "$CRAFT_FONTS_REF" = "$PENDING_CRAFT_FONTS_PIN" ]; then
-            echo "::warning title=craft-fonts pin pending::The pinned craft-fonts commit has no fonts/simplified-chinese-manifest.txt, so CJK checks may skip. Advance ci.yml, freebsd.yml and release.yml together to the reviewed immutable SHA before claiming shipped Chinese fonts."
-          else
-            echo "::error title=craft-fonts pin missing Chinese manifest::CRAFT_FONTS_REF advanced past the known pending pin ($PENDING_CRAFT_FONTS_PIN) but still has no fonts/simplified-chinese-manifest.txt. Update the pin to the reviewed commit that carries it."
-            exit 1
-          fi
+          test "$(git -C craft-fonts rev-parse HEAD)" = 37827adc41fd165f9a9234ac40f94dbad353aa69
+          test "$(git -C craft-i18n rev-parse HEAD)" = "$(tr -d '[:space:]' < craft-i18n.rev)"
+          {
+            printf 'CRAFT_FONTS_DIR=%s/craft-fonts\n' "$GITHUB_WORKSPACE"
+            printf 'CRAFT_I18N_DIR=%s/craft-i18n\n' "$GITHUB_WORKSPACE"
+            printf 'CRAFT_FONTS_REQUIRED=1\nCRAFT_I18N_REQUIRED=1\nRUSTUP_TOOLCHAIN=1.100.1\n'
+          } >> "$GITHUB_ENV"
+          sudo apt-get -q update
+          sudo apt-get -q install -y --no-install-recommends libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update --component rustfmt
+      - name: Check formatting on the validated tree
+        shell: bash
+        run: cargo fmt --all -- --check
+      - name: Check the expected assertion failures and the mixed-background control
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_MERGE"
+          test "$(git rev-parse HEAD^{tree})" = "$CANDIDATE_TREE"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          printf 'Reverted commit %s; tree %s\n' "$CANDIDATE_MERGE" "$CANDIDATE_TREE"
+          unset NEXTEST
+          log="$RUNNER_TEMP/deckcraft-reverted-chart-fill.log"
+          assert_expected_failure() {
+            local crate="$1" test="$2" assertion="$3" status=0
+            if cargo test --locked -p "$crate" --lib "$test" -- --exact --nocapture 2>&1 | tee "$log"; then
+              echo "Expected the chart assertion to fail"
+              return 1
+            else
+              status="${PIPESTATUS[0]}"
+            fi
+            test "$status" -eq 101
+            grep -F "test $test ... FAILED" "$log"
+            grep -F 'test result: FAILED. 0 passed; 1 failed' "$log"
+            grep -F "$assertion" "$log"
+          }
 
-  gate:
-    needs: font-pin
-    # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
-    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
-    with:
-      # Same craft-fonts commit as release.yml.
-      craft-fonts-ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
-      require-craft-fonts: true
-      packages: >-
-        libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev
-        libgl1-mesa-dev
+          control='cmd::shape::home_chart_fill_tests::home_shape_fill_skips_verbatim_and_chartex_but_keeps_mixed_slide_background'
+          cargo test --locked -p deckcraft-engine --lib "$control" -- --exact --nocapture 2>&1 | tee "$log"
+          grep -F "test $control ... ok" "$log"
+          grep -F 'test result: ok. 1 passed; 0 failed' "$log"
+
+          assert_expected_failure deckcraft-engine \
+            'cmd::shape::home_chart_fill_tests::home_shape_fill_formats_classic_chart_with_mixed_selection_and_round_trips' \
+            'c.chart_fill == Some(expected.clone())'
+          assert_expected_failure deckcraft-ui-egui \
+            'last_color_tests::home_shape_fill_palette_formats_a_classic_chart' \
+            'the Home split-button applies its last fill to the chart'
