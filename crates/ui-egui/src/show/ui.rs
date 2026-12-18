@@ -486,10 +486,11 @@ fn media_controls(app: &mut SlideApp, ui: &mut Ui, show: &mut Show, doc: &Presen
             }
             #[cfg(test)]
             eprintln!(
-                concat!(
-                    "media-controls result target={id:?} active={active_ids:?} next={next_media} ",
-                    "returned-focus={focused} stored-clip={:?} stored-focus={} reset={}"
-                ),
+                "media-controls result target={:?} active={:?} next={} returned-focus={} stored-clip={:?} stored-focus={} reset={}",
+                id,
+                active_ids,
+                next_media,
+                focused,
                 show.media_controls_clip,
                 show.media_controls_focused,
                 if next_media { "selected-next" } else if focused { "kept-focused-target" } else { "focus-not-reported" }
@@ -572,11 +573,14 @@ fn media_bar(app: &mut SlideApp, ui: &mut Ui, doc: &Presentation, doc_uid: u64, 
     let next_media = next_clicked || keyboard_enter || keyboard_space;
     #[cfg(test)]
     eprintln!(
-        concat!(
-            "media-bar id={id:?} other={has_other_media} button-focus={next_focused} ",
-            "pointer-click={next_clicked} enter-fallback={keyboard_enter} ",
-            "space-fallback={keyboard_space} routed-next={next_media}"
-        )
+        "media-bar id={:?} other={} button-focus={} pointer-click={} enter-fallback={} space-fallback={} routed-next={}",
+        id,
+        has_other_media,
+        next_focused,
+        next_clicked,
+        keyboard_enter,
+        keyboard_space,
+        next_media
     );
     (result.response.has_focus() || mute.has_focus() || volume.response.has_focus() || next_focused, next_media)
 }
