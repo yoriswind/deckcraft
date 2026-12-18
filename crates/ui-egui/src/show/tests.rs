@@ -548,59 +548,15 @@ fn focused_volume_controls_are_keyboard_reachable_without_a_pointer() {
 
     harness.key_press(egui::Key::Tab);
     harness.run_steps(1);
-    assert!(harness.query_by_label("Next media").is_some_and(|node| node.is_focused()), "Tab focuses Next media");
-
-    let active_ids: Vec<_> = [id, second_id]
-        .into_iter()
-        .filter(|id| harness.state().media.status(*id).is_some_and(|status| status.state != deckcraft_media::PlayState::Ended))
-        .collect();
-    let show = harness.state().show.as_ref().unwrap();
-    let doc = harness.state().session.active().unwrap().doc.clone();
-    let hidden = super::media::current_hidden(show, &doc, show.state.slide);
-    let env = craft::ui::runtime::env::Env::of_root(&harness.ctx);
-    let height = media_bar_height(&harness.ctx, &env);
-    let rendered_ids: Vec<_> = slide_media_bars(show.view, &doc, show.state.slide, height, &hidden)
-        .into_iter()
-        .filter(|(id, _, _, _)| harness.state().media.status(*id).is_some_and(|status| status.state != deckcraft_media::PlayState::Ended))
-        .map(|(id, _, _, _)| id)
-        .collect();
-    assert_eq!(active_ids.as_slice(), &[id, second_id], "both clips active immediately before Enter");
-    assert_eq!(rendered_ids.as_slice(), &[id, second_id], "both active clips have visible bars in the current view");
-    eprintln!(
-        "keyboard pre-enter active={active_ids:?} rendered={rendered_ids:?} target={:?} stored-focus={} next-widget-focused={}",
-        harness.state().show.as_ref().unwrap().media_controls_clip,
-        harness.state().show.as_ref().unwrap().media_controls_focused,
-        harness.query_by_label("Next media").is_some_and(|node| node.is_focused())
-    );
+    assert!(harness.query_by_label("Next media").is_some_and(|node| node.is_focused()), "Tab reaches the next-clip control");
     harness.key_press(egui::Key::Enter);
     harness.run_steps(1);
-    eprintln!(
-        "keyboard after-event slide={} clip={:?} stored-focus={} next-widget-focused={}",
-        harness.state().show.as_ref().unwrap().state.slide,
-        harness.state().show.as_ref().unwrap().media_controls_clip,
-        harness.state().show.as_ref().unwrap().media_controls_focused,
-        harness.query_by_label("Next media").is_some_and(|node| node.is_focused())
-    );
-    harness.run_steps(1);
-    eprintln!(
-        "keyboard next-frame slide={} clip={:?} stored-focus={} next-widget-focused={}",
-        harness.state().show.as_ref().unwrap().state.slide,
-        harness.state().show.as_ref().unwrap().media_controls_clip,
-        harness.state().show.as_ref().unwrap().media_controls_focused,
-        harness.query_by_label("Next media").is_some_and(|node| node.is_focused())
-    );
     assert_eq!(harness.state().show.as_ref().unwrap().state.slide, 0, "activating Next media does not advance the slideshow");
-    let active_after: Vec<_> = [id, second_id]
-        .into_iter()
-        .filter(|id| harness.state().media.status(*id).is_some_and(|status| status.state != deckcraft_media::PlayState::Ended))
-        .collect();
-    assert_eq!(
-        harness.state().show.as_ref().unwrap().media_controls_clip,
-        Some(second_id),
-        "Next media failed: active before={active_ids:?}, after={active_after:?}, focused={:?}",
-        harness.query_by_label("Next media").is_some_and(|node| node.is_focused())
-    );
-    assert!(harness.state().show.as_ref().unwrap().media_controls_focused, "clip change retains focus");
+    assert_eq!(harness.state().show.as_ref().unwrap().media_controls_clip, Some(second_id), "keyboard reaches the other active clip");
+    assert!(harness.state().show.as_ref().unwrap().media_controls_focused, "clip change retains keyboard focus");
+    harness.key_press(egui::Key::Tab);
+    harness.run_steps(1);
+    assert!(!harness.state().show.as_ref().unwrap().media_controls_focused, "Tab leaves the selected media controls");
 }
 
 #[test]
@@ -608,34 +564,16 @@ fn next_media_pointer_click_selects_other_active_clip() {
     use egui_kittest::kittest::Queryable;
 
     let (mut harness, _, second_id) = show_with_two_live_clips();
-    harness.get_by_label("Next media").hover();
-    harness.run_steps(1);
-    eprintln!(
-        "pointer-hover slide={} clip={:?} stored-focus={} button-focused={}",
-        harness.state().show.as_ref().unwrap().state.slide,
-        harness.state().show.as_ref().unwrap().media_controls_clip,
-        harness.state().show.as_ref().unwrap().media_controls_focused,
-        harness.query_by_label("Next media").is_some_and(|node| node.is_focused())
-    );
     harness.get_by_label("Next media").click();
     harness.run_steps(1);
-    eprintln!(
-        "pointer after-event slide={} clip={:?} stored-focus={} button-focused={}",
-        harness.state().show.as_ref().unwrap().state.slide,
-        harness.state().show.as_ref().unwrap().media_controls_clip,
-        harness.state().show.as_ref().unwrap().media_controls_focused,
-        harness.query_by_label("Next media").is_some_and(|node| node.is_focused())
-    );
-    harness.run_steps(1);
-    eprintln!(
-        "pointer next-frame slide={} clip={:?} stored-focus={} button-focused={}",
-        harness.state().show.as_ref().unwrap().state.slide,
-        harness.state().show.as_ref().unwrap().media_controls_clip,
-        harness.state().show.as_ref().unwrap().media_controls_focused,
-        harness.query_by_label("Next media").is_some_and(|node| node.is_focused())
-    );
     assert_eq!(harness.state().show.as_ref().unwrap().state.slide, 0, "pointer activation does not advance the slideshow");
     assert_eq!(harness.state().show.as_ref().unwrap().media_controls_clip, Some(second_id), "pointer activation selects the other active clip");
+    harness.get_by_label("Next media").hover();
+    harness.run_steps(1);
+    assert!(harness.state().show.as_ref().unwrap().media_controls_focused, "pointer movement within the selected bar preserves focus");
+    harness.event(egui::Event::PointerMoved(pos2(0.0, 0.0)));
+    harness.run_steps(1);
+    assert!(!harness.state().show.as_ref().unwrap().media_controls_focused, "moving the pointer away leaves the selected bar");
 }
 
 #[test]

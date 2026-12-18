@@ -8,13 +8,13 @@ permissions:
 
 jobs:
   exact-media-regression:
-    name: Keyboard and pointer media activation trace
+    name: Media selection focus handoff and leave controls
     if: github.repository == 'yoriswind/deckcraft' && github.ref == 'refs/heads/codex/deckcraft-3114-focused-media'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      CANDIDATE_MERGE: 988786c2dfbca81c0b88207ac8a31726e0b78719
-      CANDIDATE_TREE: cfe849cedfc09d59065a5b3372903897bf1b97fb
+      CANDIDATE_MERGE: 433f1fc0568d4deddd3d265d13816b856f851a7c
+      CANDIDATE_TREE: da7738e73b28d8d5dd8b36296953a7142fd8d928
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@v2.22.4
@@ -64,7 +64,9 @@ jobs:
           failed=0
           for test in \
             show::tests::focused_volume_controls_are_keyboard_reachable_without_a_pointer \
-            show::tests::next_media_pointer_click_selects_other_active_clip
+            show::tests::next_media_pointer_click_selects_other_active_clip \
+            show::tests::next_media_from_an_inactive_clip_selects_the_first_active_clip \
+            show::tests::media_controls_hide_when_pointer_is_idle
           do
             out="$RUNNER_TEMP/deckcraft-media-proof.log"
             echo "::group::$test"
