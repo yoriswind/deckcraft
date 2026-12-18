@@ -8,13 +8,13 @@ permissions:
 
 jobs:
   exact-regression:
-    name: Preset compile, legacy inputs and live persistence
+    name: Unicode preset identity, live persistence and full capacity
     if: github.repository == 'yoriswind/deckcraft' && github.ref == 'refs/heads/codex/deckcraft-3126-focused-settings'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      CANDIDATE_MERGE: ae4b7f0d9b29b2719e3420ab7682cad6146da125
-      CANDIDATE_TREE: e3786e1c28b7f9d13a61d549451132cc9af6e832
+      CANDIDATE_MERGE: 15dced0e62dedacfe1c8a484390e24c4dc63b9a3
+      CANDIDATE_TREE: e4e082f0425c6469c4980fa56fac17ccd65d77f6
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@v2.22.4
@@ -73,7 +73,8 @@ jobs:
             settings::tests::saved_slide_size_presets_round_trip_and_old_preferences_default \
             settings::tests::app_saved_slide_size_preset_flushes_and_case_update_reopens_once \
             settings::tests::malformed_slide_size_presets_do_not_discard_legacy_preferences \
-            settings::tests::duplicate_saved_slide_sizes_keep_first_valid_trimmed_ascii_name
+            settings::tests::duplicate_saved_slide_sizes_keep_first_valid_trimmed_unicode_lowercase_name \
+            dialogs::slide_size::tests::same_name_update_remains_available_at_capacity
           do
             echo "::group::$test"
             out="$RUNNER_TEMP/deckcraft-focused.log"
