@@ -1,0 +1,78 @@
+name: DeckCraft #2958 focused IndexedDB proof
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  exact-indexeddb-regressions:
+    if: github.repository == 'yoriswind/deckcraft' && github.ref == 'refs/heads/codex/deckcraft-2958-focused-indexeddb-validation'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CANDIDATE_MERGE: ab4c0f32124e1a943a9d10eef9e7707fc019643d
+      CANDIDATE_TREE: d7b9b17009c017993e222d78ba6ae7e5d4044af1
+      CHROME_FOR_TESTING_VERSION: 158.0.8127.88
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2.22.4
+        with:
+          egress-policy: audit
+      - name: Check out exact composed source
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ env.CANDIDATE_MERGE }}
+          persist-credentials: false
+      - name: Check out project font pin
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: storytold/craft-fonts
+          ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
+          path: craft-fonts
+          persist-credentials: false
+      - name: Check out project translation pin
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: storytold/craft-i18n
+          ref: e388c15f1b3a5f0c4b6a8f7a9f1a2024f7aca832
+          path: craft-i18n
+          persist-credentials: false
+      - name: Install exact Rust and browser test tools
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_MERGE"
+          test "$(git rev-parse HEAD^{tree})" = "$CANDIDATE_TREE"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          test "$(git -C craft-fonts rev-parse HEAD)" = 37827adc41fd165f9a9234ac40f94dbad353aa69
+          test "$(git -C craft-i18n rev-parse HEAD)" = "$(tr -d '[:space:]' < craft-i18n.rev)"
+          sudo apt-get -q update
+          sudo apt-get -q install -y --no-install-recommends libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+          rustup toolchain install 1.95.0 --profile minimal --no-self-update
+          rustup target add wasm32-unknown-unknown --toolchain 1.95.0
+          cargo +1.95.0 install --locked --version 0.2.129 wasm-bindgen-cli
+          test "$(wasm-bindgen-test-runner --version)" = "wasm-bindgen-test-runner 0.2.129"
+          test "$(google-chrome --version)" = "Google Chrome $CHROME_FOR_TESTING_VERSION"
+          test "$(/usr/local/share/chromedriver-linux64/chromedriver --version | awk '{print $2}')" = "$CHROME_FOR_TESTING_VERSION"
+          {
+            printf 'CRAFT_FONTS_DIR=%s/craft-fonts\n' "$GITHUB_WORKSPACE"
+            printf 'CRAFT_I18N_DIR=%s/craft-i18n\n' "$GITHUB_WORKSPACE"
+            printf 'CRAFT_FONTS_REQUIRED=1\nCRAFT_I18N_REQUIRED=1\nRUSTUP_TOOLCHAIN=1.95.0\n'
+            printf 'CHROMEDRIVER=/usr/local/share/chromedriver-linux64/chromedriver\n'
+          } >> "$GITHUB_ENV"
+      - name: Run the three real-browser saturation regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset NEXTEST
+          for test in \
+            recent::tests::saturated_save_invalidation_survives_a_fresh_storage_open \
+            recent::tests::saturated_save_invalidation_reports_when_storage_refuses_the_discard \
+            recent::tests::saturated_save_invalidations_keep_fifo_and_report_overflow
+          do
+            log="$RUNNER_TEMP/${test##*:}.log"
+            cargo test --locked -p deckcraft-web --bin deckcraft-web \
+              --target wasm32-unknown-unknown \
+              --config 'target.wasm32-unknown-unknown.runner = "wasm-bindgen-test-runner"' \
+              "$test" -- --exact --nocapture 2>&1 | tee "$log"
+            grep -F "test $test ... ok" "$log"
+            grep -E 'test result: ok\. 1 passed; 0 failed' "$log"
+          done
