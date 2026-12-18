@@ -60,16 +60,15 @@ jobs:
             printf 'CRAFT_FONTS_REQUIRED=1\nCRAFT_I18N_REQUIRED=1\nRUSTUP_TOOLCHAIN=1.95.0\n'
             printf 'CHROMEDRIVER=/usr/local/share/chromedriver-linux64/chromedriver\n'
           } >> "$GITHUB_ENV"
-      - name: Run the three real-browser saturation regressions
+      - name: Run the queued-open promotion race and reload control
         shell: bash
         run: |
           set -euo pipefail
           unset NEXTEST NO_HEADLESS CHROMEDRIVER_REMOTE GECKODRIVER GECKODRIVER_REMOTE SAFARIDRIVER SAFARIDRIVER_REMOTE MSEDGEDRIVER MSEDGEDRIVER_REMOTE
           export WASM_BINDGEN_USE_BROWSER=1
           for test in \
-            recent::tests::saturated_save_invalidation_survives_a_fresh_storage_open \
-            recent::tests::saturated_save_invalidation_reports_when_storage_refuses_the_discard \
-            recent::tests::saturated_save_invalidations_keep_fifo_and_report_overflow
+            recent::tests::queued_browser_recent_open_promotes_before_a_competing_remember \
+            recent::tests::browser_recent_reload_reads_distinct_updated_bytes_and_deletes_them
           do
             log="$RUNNER_TEMP/${test##*:}.log"
             cargo test --locked -p deckcraft-web --bin deckcraft-web \
