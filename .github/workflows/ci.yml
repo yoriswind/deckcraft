@@ -17,23 +17,42 @@ jobs:
       SHORT_TEST: ui_soak_tests::ui_soak_random_input_keeps_the_app_sound
       COMPLETE: DeckCraft isolated UI soak completed
     steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2.22.4
+        with:
+          egress-policy: audit
       - name: Check out exact PR source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        uses: actions/checkout@v7.0.1
         with:
           ref: 562f5e79917e556294f3b1b2ed298a9934d483de
           persist-credentials: false
-      - name: Set up the ordinary DeckCraft build prerequisites
-        uses: storytold/craft-common-actions/actions/gate-setup@ccc6c8f69c14bd7c4e8ee6af0c13da6cdf466f61
+      - name: Check out the project font pin
+        uses: actions/checkout@v7.0.1
         with:
-          craft-fonts-ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
-          require-craft-fonts: "true"
-          packages: >-
-            libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev
-            libgl1-mesa-dev
-          toolchain: "1.95.0"
-          cache-job: deckcraft-2971-plain-libtest
-          cache-save: "false"
-          writes: "false"
+          repository: storytold/craft-fonts
+          ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
+          path: craft-fonts
+          persist-credentials: false
+      - name: Check out the project translation pin
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: storytold/craft-i18n
+          ref: bfed1eb8df6f6fa9afe6e1c6b4683e110fd9560d
+          path: craft-i18n
+          persist-credentials: false
+      - name: Set up the Ubuntu library test
+        shell: bash
+        run: |
+          test "$(git -C craft-fonts rev-parse HEAD)" = 37827adc41fd165f9a9234ac40f94dbad353aa69
+          test "$(git -C craft-i18n rev-parse HEAD)" = "$(tr -d '[:space:]' < craft-i18n.rev)"
+          {
+            printf 'CRAFT_FONTS_DIR=%s/craft-fonts\n' "$GITHUB_WORKSPACE"
+            printf 'CRAFT_I18N_DIR=%s/craft-i18n\n' "$GITHUB_WORKSPACE"
+            printf 'CRAFT_FONTS_REQUIRED=1\nCRAFT_I18N_REQUIRED=1\nRUSTUP_TOOLCHAIN=1.95.0\n'
+          } >> "$GITHUB_ENV"
+          sudo apt-get -q update
+          sudo apt-get -q install -y --no-install-recommends libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+          rustup toolchain install 1.95.0 --profile minimal --no-self-update
       - name: Confirm exact source and run short soak through plain libtest
         shell: bash
         run: |
