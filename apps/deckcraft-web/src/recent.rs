@@ -1,0 +1,731 @@
+//! Standalone Web's Recent list. One IndexedDB record holds the ordered metadata and bytes together.
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+use deckcraft_ui_egui::{BrowserRecent, BrowserRecentOpen, BrowserRecentSaveWarning, BrowserRecents, MAX_BROWSER_RECENT_BYTES, RECENT_MAX};
+use js_sys::{Array, Promise, Uint8Array};
+use wasm_bindgen::{JsCast, JsValue, closure::Closure};
+use wasm_bindgen_futures::{JsFuture, spawn_local};
+use web_sys::{IdbDatabase, IdbFactory, IdbTransactionMode};
+
+const DATABASE: &str = "deckcraft-web-recent";
+const STORE: &str = "presentations";
+const LIST: &str = "recent";
+const MAX_NAME_BYTES: usize = 1024;
+const MAX_PENDING_ACTIONS: usize = 32;
+
+struct Snapshot {
+    entry: BrowserRecent,
+    bytes: Uint8Array,
+}
+
+impl Snapshot {
+    fn read(row: JsValue) -> Option<Self> {
+        let row = row.dyn_into::<Array>().ok()?;
+        let id = row.get(0).as_string()?;
+        let name = row.get(1).as_string()?;
+        let bytes = row.get(2).dyn_into::<Uint8Array>().ok()?;
+        let revision = row.get(3).as_string();
+        valid_snapshot(&id, &name, bytes.length() as usize).then_some(Self { entry: BrowserRecent { id, name, revision }, bytes })
+    }
+
+    fn encode(&self) -> Array {
+        let row = Array::new();
+        row.push(&self.entry.id[..].into());
+        row.push(&self.entry.name[..].into());
+        row.push(&self.bytes);
+        if let Some(revision) = &self.entry.revision {
+            row.push(&revision[..].into());
+        }
+        row
+    }
+}
+
+fn valid_snapshot(id: &str, name: &str, size: usize) -> bool {
+    id.len() == 32
+        && id.bytes().all(|b| b.is_ascii_hexdigit())
+        && !name.is_empty()
+        && name.len() <= MAX_NAME_BYTES
+        && (1..=MAX_BROWSER_RECENT_BYTES).contains(&size)
+}
+
+fn random_id() -> Option<String> {
+    let mut bytes = [0; 16];
+    web_sys::window()?.crypto().ok()?.get_random_values_with_u8_array(&mut bytes).ok()?;
+    Some(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+enum Action {
+    List,
+    Remember(Snapshot),
+    Save(Snapshot, Option<BrowserRecent>),
+    Open { id: String, promote: bool },
+    Touch(String),
+    Discard { entry: BrowserRecent, report_save: bool },
+    Remove(String),
+    Clear,
+}
+
+impl Action {
+    fn bytes(&self) -> usize {
+        match self {
+            Self::Remember(snapshot) | Self::Save(snapshot, _) => snapshot.bytes.length() as usize,
+            _ => 0,
+        }
+    }
+
+    fn writes(&self) -> bool {
+        !matches!(self, Self::List | Self::Open { promote: false, .. })
+    }
+
+    fn removes_requested_copies(&self) -> bool {
+        matches!(self, Self::Remove(_) | Self::Clear)
+    }
+
+    fn apply(self, rows: &mut Vec<Snapshot>) -> Option<BrowserRecentOpen> {
+        match self {
+            Self::List => {}
+            Self::Remember(snapshot) | Self::Save(snapshot, _) => {
+                rows.retain(|row| row.entry.id != snapshot.entry.id);
+                rows.insert(0, snapshot);
+                trim(rows);
+            }
+            Self::Open { id, promote } => {
+                let Some(index) = rows.iter().position(|row| row.entry.id == id) else { return Some(BrowserRecentOpen::Unavailable) };
+                let row = if promote {
+                    rows[..=index].rotate_right(1);
+                    let row = &mut rows[0];
+                    if row.entry.revision.is_none() {
+                        row.entry.revision = random_id();
+                    }
+                    row
+                } else {
+                    &rows[index]
+                };
+                return Some(BrowserRecentOpen::Found { entry: row.entry.clone(), bytes: row.bytes.to_vec() });
+            }
+            Self::Touch(id) => {
+                if let Some(index) = rows.iter().position(|row| row.entry.id == id) {
+                    rows[..=index].rotate_right(1);
+                }
+            }
+            Self::Discard { entry, .. } => {
+                if entry.revision.is_some() {
+                    rows.retain(|row| row.entry != entry);
+                }
+            }
+            Self::Remove(id) => rows.retain(|row| row.entry.id != id),
+            Self::Clear => rows.clear(),
+        }
+        None
+    }
+}
+
+fn trim(rows: &mut Vec<Snapshot>) {
+    let mut bytes = 0;
+    let keep = rows
+        .iter()
+        .take(RECENT_MAX)
+        .take_while(|row| {
+            bytes += row.bytes.length() as usize;
+            bytes <= MAX_BROWSER_RECENT_BYTES
+        })
+        .count();
+    rows.truncate(keep);
+}
+
+struct Outcome {
+    entries: Vec<BrowserRecent>,
+    open: Option<BrowserRecentOpen>,
+}
+
+async fn database(factory: &IdbFactory, name: &str) -> Result<IdbDatabase, JsValue> {
+    let request = factory.open_with_u32(name, 1)?;
+    let upgrade_request = request.clone();
+    let upgrade = Closure::<dyn FnMut()>::new(move || {
+        if let Ok(db) = upgrade_request.result().and_then(JsCast::dyn_into::<IdbDatabase>)
+            && let Err(error) = db.create_object_store(STORE)
+        {
+            log::warn!("Couldn't create browser Recent storage: {error:?}");
+        }
+    });
+    request.set_onupgradeneeded(Some(upgrade.as_ref().unchecked_ref()));
+    let resolved = JsFuture::from(Promise::new(&mut |resolve, reject| {
+        request.set_onsuccess(Some(&resolve));
+        request.set_onerror(Some(&reject));
+        request.set_onblocked(Some(&reject));
+    }))
+    .await;
+    request.set_onupgradeneeded(None);
+    request.set_onsuccess(None);
+    request.set_onerror(None);
+    request.set_onblocked(None);
+    resolved?;
+    request.result()?.dyn_into()
+}
+
+async fn transact(db: &IdbDatabase, action: Action) -> Result<Outcome, JsValue> {
+    let writes = action.writes();
+    let mode = if writes { IdbTransactionMode::Readwrite } else { IdbTransactionMode::Readonly };
+    let tx = db.transaction_with_str_and_mode(STORE, mode)?;
+    let store = tx.object_store(STORE)?;
+    let key = JsValue::from_str(LIST);
+    let request = store.get(&key)?;
+    let complete = Promise::new(&mut |resolve, reject| {
+        tx.set_oncomplete(Some(&resolve));
+        tx.set_onabort(Some(&reject));
+    });
+    let result = Rc::new(RefCell::new(None));
+    let read_output = result.clone();
+    let read_request = request.clone();
+    let read_tx = tx.clone();
+    let mut action = Some(action);
+    // IndexedDB accepts writes only while the transaction's request callback is active.
+    let read = Closure::<dyn FnMut()>::new(move || {
+        if let Some(action) = action.take() {
+            let outcome = read_list(&read_request, &store, &key, action, writes);
+            if outcome.is_err() {
+                let _ = read_tx.abort();
+            }
+            *read_output.borrow_mut() = Some(outcome);
+        }
+    });
+    request.set_onsuccess(Some(read.as_ref().unchecked_ref()));
+    let committed = JsFuture::from(complete).await;
+    request.set_onsuccess(None);
+    tx.set_oncomplete(None);
+    tx.set_onabort(None);
+    committed?;
+    result.borrow_mut().take().ok_or_else(|| JsValue::from_str("Browser Recent transaction returned no result"))?
+}
+
+fn read_list(
+    request: &web_sys::IdbRequest,
+    store: &web_sys::IdbObjectStore,
+    key: &JsValue,
+    action: Action,
+    writes: bool,
+) -> Result<Outcome, JsValue> {
+    let list = request.result()?.dyn_into::<Array>().unwrap_or_default();
+    let mut rows: Vec<_> = list.iter().take(RECENT_MAX).filter_map(Snapshot::read).collect();
+    trim(&mut rows);
+    let open = action.apply(&mut rows);
+    if writes {
+        let stored: Array = rows.iter().map(Snapshot::encode).collect();
+        store.put_with_key(&stored, key)?;
+    }
+    Ok(Outcome { entries: rows.into_iter().map(|row| row.entry).collect(), open })
+}
+
+#[derive(Default)]
+struct State {
+    queue: VecDeque<Action>,
+    deferred_save_discards: VecDeque<BrowserRecent>,
+    entries: Vec<BrowserRecent>,
+    hidden: VecDeque<BrowserRecent>,
+    save_warning: Option<BrowserRecentSaveWarning>,
+    delete_warning: bool,
+    open: Option<BrowserRecentOpen>,
+    active: bool,
+    open_pending: bool,
+    pending_bytes: usize,
+}
+
+#[derive(Clone)]
+pub(crate) struct Recents {
+    state: Rc<RefCell<State>>,
+    egui: egui::Context,
+    database: String,
+}
+
+impl Recents {
+    pub(crate) fn new(egui: egui::Context) -> Self {
+        let recents = Self { state: Rc::default(), egui, database: DATABASE.to_owned() };
+        recents.enqueue(Action::List);
+        recents
+    }
+
+    fn can_enqueue(state: &State, bytes: usize) -> bool {
+        state.queue.len() < MAX_PENDING_ACTIONS && bytes <= MAX_BROWSER_RECENT_BYTES.saturating_sub(state.pending_bytes)
+    }
+
+    fn enqueue(&self, action: Action) -> bool {
+        let mut state = self.state.borrow_mut();
+        let bytes = action.bytes();
+        if !Self::can_enqueue(&state, bytes) {
+            if let Action::Discard { entry, report_save: true } = &action
+                && entry.revision.is_some()
+            {
+                // Keep only the metadata needed to invalidate a prior saved revision.
+                if state.deferred_save_discards.contains(entry) {
+                    return true;
+                }
+                if state.deferred_save_discards.len() < RECENT_MAX {
+                    state.deferred_save_discards.push_back(entry.clone());
+                    return true;
+                }
+            }
+            if action.removes_requested_copies() {
+                state.delete_warning = true;
+                self.egui.request_repaint();
+            }
+            return false;
+        }
+        state.pending_bytes += bytes;
+        state.queue.push_back(action);
+        if !state.active {
+            state.active = true;
+            let worker = self.clone();
+            spawn_local(async move { worker.drain().await });
+        }
+        true
+    }
+
+    async fn drain(self) {
+        while let Some(action) = self.pop() {
+            let is_open = matches!(action, Action::Open { .. });
+            let is_delete = action.removes_requested_copies();
+            let bytes = action.bytes();
+            let outcome = self.run_action(action).await;
+            let mut state = self.state.borrow_mut();
+            state.pending_bytes -= bytes;
+            match outcome {
+                Ok(outcome) => {
+                    state.entries = outcome.entries;
+                    if is_open {
+                        state.open = outcome.open.map(|open| match open {
+                            BrowserRecentOpen::Found { ref entry, .. } if state.hidden.contains(entry) => BrowserRecentOpen::Unavailable,
+                            other => other,
+                        });
+                    }
+                }
+                Err(error) => {
+                    log::warn!("Browser Recent storage is unavailable: {error:?}");
+                    state.delete_warning |= is_delete;
+                    if is_open {
+                        state.open = Some(BrowserRecentOpen::Unavailable);
+                    }
+                }
+            }
+            self.egui.request_repaint();
+        }
+    }
+
+    async fn run_action(&self, action: Action) -> Result<Outcome, JsValue> {
+        match action {
+            Action::Open { id, promote: true } => match perform(&self.database, Action::Open { id: id.clone(), promote: true }).await {
+                Ok(outcome) => Ok(outcome),
+                Err(error) => {
+                    log::warn!("Browser Recent could not promote the copy: {error:?}");
+                    perform(&self.database, Action::Open { id, promote: false }).await
+                }
+            },
+            Action::Save(snapshot, previous) => match perform(&self.database, Action::Remember(snapshot)).await {
+                Ok(outcome) => Ok(outcome),
+                Err(error) => {
+                    log::warn!("Browser Recent could not retain the saved copy: {error:?}");
+                    if let Some(entry) = previous {
+                        self.hide(&entry);
+                        self.discard_in_storage(entry, true).await
+                    } else {
+                        self.warn_save(BrowserRecentSaveWarning::CopyUnavailable);
+                        Err(error)
+                    }
+                }
+            },
+            Action::Discard { entry, report_save } => self.discard_in_storage(entry, report_save).await,
+            action => perform(&self.database, action).await,
+        }
+    }
+
+    async fn discard_in_storage(&self, entry: BrowserRecent, report_save: bool) -> Result<Outcome, JsValue> {
+        // An unversioned snapshot that could only be read cannot be identified for deletion.
+        let result = if entry.revision.is_some() {
+            perform(&self.database, Action::Discard { entry, report_save }).await
+        } else {
+            Err(JsValue::from_str("The browser copy has no stored revision"))
+        };
+        if report_save {
+            let warning = if result.is_ok() { BrowserRecentSaveWarning::CopyUnavailable } else { BrowserRecentSaveWarning::OlderCopyMayRemain };
+            self.warn_save(warning);
+        }
+        result
+    }
+
+    fn schedule_discard(&self, entry: BrowserRecent, report_save: bool) {
+        self.hide(&entry);
+        if !self.enqueue(Action::Discard { entry, report_save }) && report_save {
+            self.warn_save(BrowserRecentSaveWarning::OlderCopyMayRemain);
+        }
+    }
+
+    fn hide(&self, entry: &BrowserRecent) {
+        let mut state = self.state.borrow_mut();
+        state.hidden.retain(|hidden| hidden != entry);
+        state.hidden.push_front(entry.clone());
+        state.hidden.truncate(RECENT_MAX + MAX_PENDING_ACTIONS);
+        // The app may finish a save before consuming an already completed open.
+        if matches!(&state.open, Some(BrowserRecentOpen::Found { entry: opened, .. }) if opened == entry) {
+            state.open = Some(BrowserRecentOpen::Unavailable);
+        }
+        self.egui.request_repaint();
+    }
+
+    fn warn_save(&self, warning: BrowserRecentSaveWarning) {
+        let mut state = self.state.borrow_mut();
+        if !matches!(state.save_warning, Some(BrowserRecentSaveWarning::OlderCopyMayRemain)) {
+            state.save_warning = Some(warning);
+        }
+        self.egui.request_repaint();
+    }
+
+    fn pop(&self) -> Option<Action> {
+        let mut state = self.state.borrow_mut();
+        let next = state.queue.pop_front();
+        if next.is_some()
+            && let Some(entry) = state.deferred_save_discards.pop_front()
+        {
+            // Claim the freed slot before accepting any later operation.
+            state.queue.push_back(Action::Discard { entry, report_save: true });
+        }
+        state.active = next.is_some();
+        next
+    }
+}
+
+async fn perform(database_name: &str, action: Action) -> Result<Outcome, JsValue> {
+    let factory = web_sys::window().and_then(|win| win.indexed_db().ok().flatten()).ok_or_else(|| JsValue::from_str("IndexedDB unavailable"))?;
+    let db = database(&factory, database_name).await?;
+    let result = transact(&db, action).await;
+    db.close();
+    result
+}
+
+impl BrowserRecents for Recents {
+    fn entries(&self) -> Vec<BrowserRecent> {
+        let state = self.state.borrow();
+        state.entries.iter().filter(|entry| !state.hidden.contains(entry)).cloned().collect()
+    }
+
+    fn remember(&self, name: &str, bytes: &[u8]) -> Option<BrowserRecent> {
+        if !Self::can_enqueue(&self.state.borrow(), bytes.len()) {
+            return None;
+        }
+        let snapshot = snapshot(None, name, bytes)?;
+        let entry = snapshot.entry.clone();
+        self.enqueue(Action::Remember(snapshot)).then_some(entry)
+    }
+
+    fn record_save(&self, previous: Option<&BrowserRecent>, name: &str, bytes: Option<&[u8]>) -> Option<BrowserRecent> {
+        if let Some(bytes) = bytes.filter(|bytes| Self::can_enqueue(&self.state.borrow(), bytes.len()))
+            && let Some(snapshot) = snapshot(previous, name, bytes)
+        {
+            let entry = snapshot.entry.clone();
+            if self.enqueue(Action::Save(snapshot, previous.cloned())) {
+                return Some(entry);
+            }
+        }
+        if let Some(entry) = previous {
+            self.schedule_discard(entry.clone(), true);
+        } else {
+            self.warn_save(BrowserRecentSaveWarning::CopyUnavailable);
+        }
+        None
+    }
+
+    fn take_save_warning(&self) -> Option<BrowserRecentSaveWarning> {
+        self.state.borrow_mut().save_warning.take()
+    }
+
+    fn take_delete_warning(&self) -> bool {
+        std::mem::take(&mut self.state.borrow_mut().delete_warning)
+    }
+
+    fn open(&self, id: &str) {
+        if self.state.borrow().open_pending {
+            return;
+        }
+        if self.enqueue(Action::Open { id: id.into(), promote: true }) {
+            self.state.borrow_mut().open_pending = true;
+        }
+    }
+
+    fn touch(&self, id: &str) {
+        self.enqueue(Action::Touch(id.into()));
+    }
+
+    fn take_open(&self) -> Option<BrowserRecentOpen> {
+        let mut state = self.state.borrow_mut();
+        let result = state.open.take()?;
+        state.open_pending = false;
+        Some(result)
+    }
+
+    fn discard(&self, entry: BrowserRecent) {
+        self.schedule_discard(entry, false);
+    }
+
+    fn remove(&self, id: &str) {
+        self.enqueue(Action::Remove(id.into()));
+    }
+
+    fn clear(&self) {
+        self.enqueue(Action::Clear);
+    }
+}
+
+fn snapshot(previous: Option<&BrowserRecent>, name: &str, bytes: &[u8]) -> Option<Snapshot> {
+    let id = previous.map(|entry| entry.id.clone()).or_else(random_id)?;
+    if !valid_snapshot(&id, name, bytes.len()) {
+        return None;
+    }
+    let entry = BrowserRecent { id, name: name.to_owned(), revision: Some(random_id()?) };
+    Some(Snapshot { entry, bytes: Uint8Array::from(bytes) })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used)]
+
+    use wasm_bindgen::JsCast;
+
+    use super::{
+        Action, BrowserRecent, BrowserRecentOpen, BrowserRecentSaveWarning, BrowserRecents, DATABASE, JsFuture, MAX_PENDING_ACTIONS, Promise,
+        RECENT_MAX, Recents, Snapshot, State, Uint8Array, perform, random_id, transact,
+    };
+
+    fn remember(id: &str, bytes: &[u8]) -> Action {
+        let entry = BrowserRecent { id: id.into(), name: "Talk.deckcraft".into(), revision: Some(random_id().unwrap()) };
+        Action::Remember(Snapshot { entry, bytes: Uint8Array::from(bytes) })
+    }
+
+    fn test_worker() -> Recents {
+        // The tests start the real queue explicitly, without a concurrent scheduled drain.
+        Recents {
+            state: std::rc::Rc::new(std::cell::RefCell::new(State { active: true, ..State::default() })),
+            egui: egui::Context::default(),
+            database: format!("{DATABASE}-test-{}", random_id().unwrap()),
+        }
+    }
+
+    fn delete_test_database(name: &str) {
+        web_sys::window().unwrap().indexed_db().unwrap().unwrap().delete_database(name).unwrap();
+    }
+
+    fn fill_action_queue(worker: &Recents) {
+        worker.state.borrow_mut().active = true;
+        let queued = worker.state.borrow().queue.len();
+        for _ in queued..MAX_PENDING_ACTIONS {
+            assert!(worker.enqueue(Action::List));
+        }
+    }
+
+    async fn open_at_newer_version(name: &str) -> web_sys::IdbDatabase {
+        // The worker's normal version-1 open now fails with VersionError.
+        let factory = web_sys::window().unwrap().indexed_db().unwrap().unwrap();
+        let request = factory.open_with_u32(name, 2).unwrap();
+        JsFuture::from(Promise::new(&mut |resolve, reject| {
+            request.set_onsuccess(Some(&resolve));
+            request.set_onerror(Some(&reject));
+            request.set_onblocked(Some(&reject));
+        }))
+        .await
+        .unwrap();
+        request.result().unwrap().dyn_into().unwrap()
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn browser_recent_reports_deletions_rejected_by_a_full_queue() {
+        let worker = test_worker();
+        fill_action_queue(&worker);
+
+        worker.remove(&format!("{:032x}", 0));
+        assert!(worker.take_delete_warning());
+        worker.clear();
+        assert!(worker.take_delete_warning());
+        assert!(!worker.take_delete_warning());
+        assert_eq!(worker.state.borrow().queue.len(), MAX_PENDING_ACTIONS);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn browser_recent_reports_deletions_when_it_cannot_open_storage() {
+        let worker = test_worker();
+        let id = random_id().unwrap();
+        perform(&worker.database, remember(&id, b"retained")).await.unwrap();
+        let db = open_at_newer_version(&worker.database).await;
+
+        worker.remove(&id);
+        worker.clone().drain().await;
+        assert!(worker.take_delete_warning());
+
+        worker.state.borrow_mut().active = true;
+        worker.clear();
+        worker.clone().drain().await;
+        assert!(worker.take_delete_warning());
+        assert!(worker.take_save_warning().is_none());
+
+        let result = transact(&db, Action::Open { id, promote: false }).await.unwrap();
+        assert!(matches!(result.open, Some(BrowserRecentOpen::Found { bytes, .. }) if bytes == b"retained"));
+        db.close();
+        delete_test_database(&worker.database);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn queued_browser_recent_open_promotes_before_a_competing_remember() {
+        let worker = test_worker();
+        let first = format!("{:032x}", 0);
+        let second = format!("{:032x}", 1);
+        for index in 0..RECENT_MAX {
+            assert!(worker.enqueue(remember(&format!("{index:032x}"), b"original")));
+        }
+        worker.open(&first);
+        let new = worker.remember("New.deckcraft", b"new").unwrap();
+        worker.clone().drain().await;
+
+        let opened = worker.take_open().unwrap();
+        assert!(matches!(opened, BrowserRecentOpen::Found { entry, bytes } if entry.id == first && bytes == b"original"));
+        let entries = worker.entries();
+        assert_eq!(entries.len(), RECENT_MAX);
+        assert_eq!(entries[0].id, new.id);
+        assert_eq!(entries[1].id, first);
+        assert!(!entries.iter().any(|entry| entry.id == second));
+        delete_test_database(&worker.database);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn browser_recent_reload_reads_distinct_updated_bytes_and_deletes_them() {
+        let worker = test_worker();
+        let db_name = &worker.database;
+        let first = random_id().expect("first entry id");
+        let second = random_id().expect("second entry id");
+        perform(db_name, remember(&first, b"original")).await.unwrap();
+        perform(db_name, remember(&second, b"same name")).await.unwrap();
+        perform(db_name, remember(&first, b"edited")).await.unwrap();
+
+        let opened = perform(db_name, Action::Open { id: first.clone(), promote: true }).await.unwrap();
+        assert_eq!(opened.entries.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), [first.as_str(), second.as_str()]);
+        assert!(matches!(opened.open, Some(BrowserRecentOpen::Found { bytes, .. }) if bytes == b"edited"));
+
+        worker.remove(&first);
+        worker.clone().drain().await;
+        assert!(!worker.take_delete_warning());
+        let removed = perform(db_name, Action::Open { id: first, promote: false }).await.unwrap();
+        assert!(matches!(removed.open, Some(BrowserRecentOpen::Unavailable)));
+        assert_eq!(removed.entries.len(), 1);
+        assert_eq!(removed.entries[0].id, second);
+
+        worker.state.borrow_mut().active = true;
+        worker.clear();
+        worker.clone().drain().await;
+        assert!(!worker.take_delete_warning());
+        let empty = perform(db_name, Action::Open { id: second, promote: false }).await.unwrap();
+        assert!(empty.entries.is_empty());
+        assert!(matches!(empty.open, Some(BrowserRecentOpen::Unavailable)));
+        delete_test_database(db_name);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn omitted_save_discards_its_revision_without_deleting_a_newer_copy() {
+        let worker = test_worker();
+        let original = worker.remember("Talk.deckcraft", b"original").unwrap();
+        assert!(worker.enqueue(remember(&original.id, b"newer")));
+        assert!(worker.record_save(Some(&original), "Talk.deckcraft", None).is_none());
+        worker.clone().drain().await;
+        assert!(matches!(worker.take_save_warning(), Some(BrowserRecentSaveWarning::CopyUnavailable)));
+
+        let read = perform(&worker.database, Action::Open { id: original.id, promote: false }).await.unwrap();
+        assert!(matches!(read.open, Some(BrowserRecentOpen::Found { bytes, .. }) if bytes == b"newer"));
+        let newer = read.entries.first().unwrap();
+
+        worker.state.borrow_mut().active = true;
+        assert!(worker.record_save(Some(newer), "Talk.deckcraft", None).is_none());
+        worker.clone().drain().await;
+        assert!(matches!(worker.take_save_warning(), Some(BrowserRecentSaveWarning::CopyUnavailable)));
+        let listed = perform(&worker.database, Action::List).await.unwrap();
+        assert!(listed.entries.is_empty());
+        delete_test_database(&worker.database);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn saturated_save_invalidation_survives_a_fresh_storage_open() {
+        let worker = test_worker();
+        let stale = worker.remember("Stale.deckcraft", b"stale").unwrap();
+        let replaced = worker.remember("Replaced.deckcraft", b"previous").unwrap();
+        let other = worker.remember("Unrelated.deckcraft", b"unrelated").unwrap();
+        worker.open(&stale.id);
+        worker.clone().drain().await;
+        assert!(
+            matches!(&worker.state.borrow().open, Some(BrowserRecentOpen::Found { entry, bytes }) if entry == &stale && bytes.as_slice() == b"stale")
+        );
+
+        worker.state.borrow_mut().active = true;
+        assert!(worker.enqueue(remember(&replaced.id, b"newer")));
+        fill_action_queue(&worker);
+        assert!(worker.record_save(Some(&stale), &stale.name, Some(b"just saved")).is_none());
+        assert!(worker.record_save(Some(&replaced), &replaced.name, None).is_none());
+        assert!(!worker.entries().contains(&stale));
+        assert!(matches!(worker.take_open(), Some(BrowserRecentOpen::Unavailable)));
+        assert!(worker.take_save_warning().is_none());
+        worker.clone().drain().await;
+
+        assert!(matches!(worker.take_save_warning(), Some(BrowserRecentSaveWarning::CopyUnavailable)));
+        assert!(!worker.take_delete_warning());
+        let gone = perform(&worker.database, Action::Open { id: stale.id, promote: false }).await.unwrap();
+        assert!(matches!(gone.open, Some(BrowserRecentOpen::Unavailable)));
+        assert_eq!(gone.entries.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), [replaced.id.as_str(), other.id.as_str()]);
+        for (id, expected) in [(replaced.id, b"newer".as_slice()), (other.id, b"unrelated".as_slice())] {
+            let read = perform(&worker.database, Action::Open { id, promote: false }).await.unwrap();
+            assert!(matches!(read.open, Some(BrowserRecentOpen::Found { bytes, .. }) if bytes == expected));
+        }
+        delete_test_database(&worker.database);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn saturated_save_invalidation_reports_when_storage_refuses_the_discard() {
+        let worker = test_worker();
+        let stale = worker.remember("Stale.deckcraft", b"stale").unwrap();
+        worker.clone().drain().await;
+        let db = open_at_newer_version(&worker.database).await;
+
+        fill_action_queue(&worker);
+        assert!(worker.record_save(Some(&stale), &stale.name, None).is_none());
+        assert!(!worker.entries().contains(&stale));
+        worker.clone().drain().await;
+
+        assert!(matches!(worker.take_save_warning(), Some(BrowserRecentSaveWarning::OlderCopyMayRemain)));
+        assert!(!worker.take_delete_warning());
+        let read = transact(&db, Action::Open { id: stale.id, promote: false }).await.unwrap();
+        assert!(matches!(read.open, Some(BrowserRecentOpen::Found { bytes, .. }) if bytes == b"stale"));
+        db.close();
+        delete_test_database(&worker.database);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn saturated_save_invalidations_keep_fifo_and_report_overflow() {
+        let worker = test_worker();
+        fill_action_queue(&worker);
+        let entries: Vec<_> = (0..RECENT_MAX)
+            .map(|at| BrowserRecent { id: format!("{at:032x}"), name: "Talk.deckcraft".into(), revision: Some("prior".into()) })
+            .collect();
+        for entry in &entries {
+            assert!(worker.record_save(Some(entry), &entry.name, None).is_none());
+        }
+        let first = &entries[0];
+        assert!(worker.record_save(Some(first), &first.name, None).is_none());
+        assert!(worker.take_save_warning().is_none(), "a duplicate fits without another slot");
+        let overflow = BrowserRecent { revision: Some("another revision".into()), ..first.clone() };
+        assert!(worker.record_save(Some(&overflow), &overflow.name, None).is_none());
+        assert!(matches!(worker.take_save_warning(), Some(BrowserRecentSaveWarning::OlderCopyMayRemain)));
+
+        assert!(matches!(worker.pop(), Some(Action::List)));
+        assert!(!worker.enqueue(Action::Touch(first.id.clone())), "the deferred discard occupies the freed slot");
+        for _ in 1..MAX_PENDING_ACTIONS {
+            assert!(matches!(worker.pop(), Some(Action::List)));
+        }
+        for expected in entries {
+            assert!(matches!(worker.pop(), Some(Action::Discard { entry, report_save: true }) if entry == expected));
+        }
+        assert!(worker.pop().is_none());
+    }
+}
