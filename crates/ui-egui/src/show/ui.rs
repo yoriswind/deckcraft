@@ -1,6 +1,6 @@
 use super::commands::{ShowCommands, ShowWindow, run_command};
 use super::frames::{self, ShowFrameOptions};
-use super::media::{media_bar_height, media_bar_target, shapes_under_pointer};
+use super::media::{media_bar_height, media_bar_target, shapes_under_pointer, slide_media_bars};
 use super::presenter::{PresenterTimer, presenter_pass};
 use super::tool::{Out, ShowTool};
 use super::{Blank, PresenterStart, Show, ShowZoomInputs, SlideApp, bars, grid};
@@ -36,6 +36,24 @@ struct PagePass<'a> {
     now: f64,
     room: Rect,
     zoom: ShowZoomInputs<'a>,
+}
+
+struct MediaBarTarget<'a> {
+    id: deckcraft_model::ShapeId,
+    clip: &'a deckcraft_model::MediaClip,
+    rect: Rect,
+    has_other_media: bool,
+}
+
+pub(super) fn next_active_media(active_ids: &[deckcraft_model::ShapeId], current: deckcraft_model::ShapeId) -> Option<deckcraft_model::ShapeId> {
+    let Some(index) = active_ids.iter().position(|id| *id == current) else {
+        return active_ids.first().copied();
+    };
+    (active_ids.len() > 1).then(|| active_ids[(index + 1) % active_ids.len()])
+}
+
+pub(super) fn has_other_active_media(active_ids: &[deckcraft_model::ShapeId], target: deckcraft_model::ShapeId) -> bool {
+    active_ids.iter().any(|active| *active != target)
 }
 
 /// Runs the audience page's controls, pointer tool and picture in the same pass.
@@ -412,25 +430,93 @@ fn prepare(app: &mut SlideApp, show: &mut Show, doc: &Arc<Presentation>, doc_uid
     frames::prepare(show, doc, &app.media, ctx, now, &gifs, room_px)
 }
 
-fn media_controls(app: &mut SlideApp, ui: &mut Ui, show: &Show, doc: &Presentation, doc_uid: u64, now: f64, view: CanvasView) {
-    if !doc.show.show_media_controls || !show.pointer_awake(now) || show.zoomed || show.zoom_arm || show.ended || show.blank.is_some() {
-        return;
-    }
+fn media_controls(app: &mut SlideApp, ui: &mut Ui, show: &mut Show, doc: &Presentation, doc_uid: u64, now: f64, view: CanvasView) {
     let pointer = pointer::frame(ui.ctx()).pos;
-    if let Some(at) = pointer.map(|p| view.to_doc(p)) {
-        let height = media_bar_height(ui.ctx(), &craft::ui::runtime::env::Env::of(ui));
-        if let Some((id, clip, rect)) = media_bar_target(doc, show, view, at, height) {
-            media_bar(app, ui, doc, doc_uid, id, &clip, rect);
-        }
+    let pointer_awake = show.pointer_awake(now);
+    let pointer_moved = ui.ctx().input(|input| input.pointer.delta() != egui::Vec2::ZERO);
+    if !doc.show.show_media_controls || show.zoomed || show.zoom_arm || show.ended || show.blank.is_some() {
+        show.media_controls_focus_handoff = false;
+        show.media_controls_focused = false;
+        show.media_controls_clip = None;
+        return;
     }
     if show.pen || show.laser {
-        return;
+        show.media_controls_focus_handoff = false;
+        show.media_controls_focused = false;
+        show.media_controls_clip = None;
+    }
+    if !show.pen && !show.laser {
+        let height = media_bar_height(ui.ctx(), &craft::ui::runtime::env::Env::of(ui));
+        let hidden = super::media::current_hidden(show, doc, show.state.slide);
+        let bars = slide_media_bars(view, doc, show.state.slide, height, &hidden);
+        let pointer_target =
+            if pointer_awake && let Some(at) = pointer.map(|p| view.to_doc(p)) {
+                media_bar_target(doc, show, view, at, height)
+            } else {
+                None
+            };
+        if show.media_controls_focused
+            && pointer_awake
+            && pointer_moved
+            && !show.media_controls_focus_handoff
+            && pointer_target.as_ref().is_none_or(|(id, _, _)| Some(*id) != show.media_controls_clip)
+        {
+            show.media_controls_focused = false;
+            show.media_controls_clip = None;
+        }
+        let target = if show.media_controls_focused {
+            show.media_controls_clip
+                .and_then(|id| {
+                    bars.iter()
+                        .find(|(candidate, _, _, _)| {
+                            *candidate == id && app.media.status(*candidate).is_none_or(|status| status.state != deckcraft_media::PlayState::Ended)
+                        })
+                        .map(|(id, clip, _, rect)| (*id, clip.clone(), *rect))
+                })
+                .or_else(|| {
+                    bars.iter()
+                        .find(|(id, _, _, _)| app.media.status(*id).is_some_and(|status| status.state != deckcraft_media::PlayState::Ended))
+                        .map(|(id, clip, _, rect)| (*id, clip.clone(), *rect))
+                })
+        } else if pointer_awake && pointer.is_some() {
+            pointer_target
+        } else {
+            bars.iter()
+                .find(|(id, _, _, _)| app.media.status(*id).is_some_and(|status| status.state != deckcraft_media::PlayState::Ended))
+                .map(|(id, clip, _, rect)| (*id, clip.clone(), *rect))
+        };
+        let active_ids: Vec<_> = bars
+            .iter()
+            .filter(|(id, _, _, _)| app.media.status(*id).is_some_and(|status| status.state != deckcraft_media::PlayState::Ended))
+            .map(|(id, _, _, _)| *id)
+            .collect();
+        if let Some((id, clip, rect)) = target {
+            let target = MediaBarTarget { id, clip: &clip, rect, has_other_media: has_other_active_media(&active_ids, id) };
+            let focus_handoff = show.media_controls_focus_handoff && show.media_controls_clip == Some(id);
+            show.media_controls_focus_handoff = false;
+            let (focused, next_media) = media_bar(app, ui, doc, doc_uid, target, focus_handoff);
+            if next_media && let Some(next) = next_active_media(&active_ids, id) {
+                show.media_controls_focused = true;
+                show.media_controls_clip = Some(next);
+                show.media_controls_focus_handoff = true;
+            } else if focus_handoff {
+                show.media_controls_focused = true;
+                show.media_controls_clip = Some(id);
+            } else {
+                show.media_controls_focused = focused;
+                show.media_controls_clip = focused.then_some(id);
+            }
+        } else {
+            show.media_controls_focused = false;
+            show.media_controls_clip = None;
+            show.media_controls_focus_handoff = false;
+        }
     }
     let gifs = app.media.gifs(doc_uid, doc, show.state.slide, now, &app.session.gif_paused);
-    for gif in gifs {
+    for gif in gifs.into_iter().filter(|_| !show.pen) {
         let x = gif.rect;
         let rect = Rect::from_two_pos(view.to_screen(Point::new(x.x, x.y)), view.to_screen(Point::new(x.x + x.w, x.y + x.h)));
-        if !pointer.is_some_and(|p| rect.contains(p)) {
+        if !pointer_awake || !pointer.is_some_and(|p| rect.contains(p)) {
             continue;
         }
         let button_rect = crate::media::gif_button_rect(rect);
@@ -447,15 +533,8 @@ fn media_controls(app: &mut SlideApp, ui: &mut Ui, show: &Show, doc: &Presentati
     }
 }
 
-fn media_bar(
-    app: &mut SlideApp,
-    ui: &mut Ui,
-    doc: &Presentation,
-    doc_uid: u64,
-    id: deckcraft_model::ShapeId,
-    clip: &deckcraft_model::MediaClip,
-    rect: Rect,
-) {
+fn media_bar(app: &mut SlideApp, ui: &mut Ui, doc: &Presentation, doc_uid: u64, target: MediaBarTarget<'_>, focus_handoff: bool) -> (bool, bool) {
+    let MediaBarTarget { id, clip, rect, has_other_media } = target;
     let status = app.media.status(id);
     let position = status.as_ref().map_or(clip.trim_start_ms as f64 / 1000.0, |s| s.position);
     let duration = status.as_ref().map(|s| s.duration).filter(|d| *d > 0.0).unwrap_or(clip.duration_ms as f64 / 1000.0);
@@ -468,7 +547,7 @@ fn media_bar(
     if let Some(error) = status.as_ref().and_then(|s| s.error.as_ref()) {
         controls = controls.error(error.clone());
     }
-    let mut child = ui.new_child(UiBuilder::new().id_salt(("show.media", id.0)).max_rect(rect));
+    let mut child = ui.new_child(UiBuilder::new().id_salt("show.media").max_rect(rect));
     let result = controls.show(&mut child);
     if result.toggle {
         app.media.toggle(doc_uid, doc, id, clip, crate::media::Owner::Show);
@@ -476,6 +555,41 @@ fn media_bar(
     if let Some(position) = result.seek.landed().copied().or_else(|| result.nudge.map(|dt| (position + dt).max(0.0))) {
         app.media.seek(doc_uid, doc, id, clip, position, crate::media::Owner::Show);
     }
+    let volume = f64::from(app.media.volume(id).unwrap_or(clip.volume as f32));
+    let active = status.as_ref().is_some_and(|s| s.state != deckcraft_media::PlayState::Ended);
+    let mute = craft::ui::buttons::Button::new(craft::ui::runtime::env::Word::plain(if volume <= 0.0 { "Unmute" } else { "Mute" }))
+        .enabled(active)
+        .show(&mut child);
+    let mute_clicked = craft::ui::contract::clicked(&mute);
+    if mute_clicked {
+        let next = if volume <= 0.0 { app.media.restore_volume(id) } else { 0.0 };
+        app.media.set_volume(doc_uid, doc, id, next);
+    }
+    let volume = craft::ui::value_drag::Slider::new(craft::ui::contract::Bind::given(volume), 0.0..=1.0)
+        .label(craft::ui::runtime::env::Word::plain("Volume"))
+        .enabled(active)
+        .show(&mut child);
+    if !mute_clicked && let Some(volume) = volume.events.value().copied() {
+        app.media.set_volume(doc_uid, doc, id, volume);
+    }
+    let next = craft::ui::buttons::Button::new(craft::ui::runtime::env::Word::plain("Next media")).enabled(has_other_media);
+    let next = if focus_handoff { next.request_focus(craft::ui::runtime::focus::FocusRequest::Take) } else { next };
+    let next = next.show(&mut child);
+    let next_clicked = craft::ui::contract::clicked(&next);
+    // Craft tracks component focus while egui retains the slideshow canvas.
+    let next_focused = has_other_media && (next.has_focus() || craft::ui::runtime::focus::is_focused(ui.ctx(), next.id));
+    let keyboard_activation = !next_clicked
+        && next_focused
+        && ui.ctx().input_mut(|input| {
+            input.consume_key(egui::Modifiers::NONE, egui::Key::Enter) || input.consume_key(egui::Modifiers::NONE, egui::Key::Space)
+        });
+    let controls_focused = result.response.has_focus()
+        || mute.has_focus()
+        || craft::ui::runtime::focus::is_focused(ui.ctx(), mute.id)
+        || volume.response.has_focus()
+        || craft::ui::runtime::focus::is_focused(ui.ctx(), volume.response.id)
+        || next_focused;
+    (controls_focused, next_clicked || keyboard_activation)
 }
 
 fn begin_show(show: &mut Show, doc: &Presentation, now: f64) {
