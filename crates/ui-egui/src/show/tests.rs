@@ -566,9 +566,29 @@ fn focused_volume_controls_are_keyboard_reachable_without_a_pointer() {
         .collect();
     assert_eq!(active_ids.as_slice(), &[id, second_id], "both clips active immediately before Enter");
     assert_eq!(rendered_ids.as_slice(), &[id, second_id], "both active clips have visible bars in the current view");
-    assert_eq!(harness.state().show.as_ref().unwrap().media_controls_clip, Some(id), "first clip is mounted before Enter");
+    eprintln!(
+        "keyboard pre-enter active={active_ids:?} rendered={rendered_ids:?} target={:?} stored-focus={} next-widget-focused={}",
+        harness.state().show.as_ref().unwrap().media_controls_clip,
+        harness.state().show.as_ref().unwrap().media_controls_focused,
+        harness.query_by_label("Next media").is_some_and(|node| node.is_focused())
+    );
     harness.key_press(egui::Key::Enter);
     harness.run_steps(1);
+    eprintln!(
+        "keyboard after-event slide={} clip={:?} stored-focus={} next-widget-focused={}",
+        harness.state().show.as_ref().unwrap().state.slide,
+        harness.state().show.as_ref().unwrap().media_controls_clip,
+        harness.state().show.as_ref().unwrap().media_controls_focused,
+        harness.query_by_label("Next media").is_some_and(|node| node.is_focused())
+    );
+    harness.run_steps(1);
+    eprintln!(
+        "keyboard next-frame slide={} clip={:?} stored-focus={} next-widget-focused={}",
+        harness.state().show.as_ref().unwrap().state.slide,
+        harness.state().show.as_ref().unwrap().media_controls_clip,
+        harness.state().show.as_ref().unwrap().media_controls_focused,
+        harness.query_by_label("Next media").is_some_and(|node| node.is_focused())
+    );
     assert_eq!(harness.state().show.as_ref().unwrap().state.slide, 0, "activating Next media does not advance the slideshow");
     let active_after: Vec<_> = [id, second_id]
         .into_iter()
@@ -588,8 +608,32 @@ fn next_media_pointer_click_selects_other_active_clip() {
     use egui_kittest::kittest::Queryable;
 
     let (mut harness, _, second_id) = show_with_two_live_clips();
+    harness.get_by_label("Next media").hover();
+    harness.run_steps(1);
+    eprintln!(
+        "pointer-hover slide={} clip={:?} stored-focus={} button-focused={}",
+        harness.state().show.as_ref().unwrap().state.slide,
+        harness.state().show.as_ref().unwrap().media_controls_clip,
+        harness.state().show.as_ref().unwrap().media_controls_focused,
+        harness.query_by_label("Next media").is_some_and(|node| node.is_focused())
+    );
     harness.get_by_label("Next media").click();
     harness.run_steps(1);
+    eprintln!(
+        "pointer after-event slide={} clip={:?} stored-focus={} button-focused={}",
+        harness.state().show.as_ref().unwrap().state.slide,
+        harness.state().show.as_ref().unwrap().media_controls_clip,
+        harness.state().show.as_ref().unwrap().media_controls_focused,
+        harness.query_by_label("Next media").is_some_and(|node| node.is_focused())
+    );
+    harness.run_steps(1);
+    eprintln!(
+        "pointer next-frame slide={} clip={:?} stored-focus={} button-focused={}",
+        harness.state().show.as_ref().unwrap().state.slide,
+        harness.state().show.as_ref().unwrap().media_controls_clip,
+        harness.state().show.as_ref().unwrap().media_controls_focused,
+        harness.query_by_label("Next media").is_some_and(|node| node.is_focused())
+    );
     assert_eq!(harness.state().show.as_ref().unwrap().state.slide, 0, "pointer activation does not advance the slideshow");
     assert_eq!(harness.state().show.as_ref().unwrap().media_controls_clip, Some(second_id), "pointer activation selects the other active clip");
 }

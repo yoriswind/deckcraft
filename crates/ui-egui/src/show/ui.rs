@@ -466,6 +466,14 @@ fn media_controls(app: &mut SlideApp, ui: &mut Ui, show: &mut Show, doc: &Presen
             .filter(|(id, _, _, _)| app.media.status(*id).is_some_and(|status| status.state != deckcraft_media::PlayState::Ended))
             .map(|(id, _, _, _)| *id)
             .collect();
+        #[cfg(test)]
+        eprintln!(
+            "media-controls choose focused={} clip={:?} pointer-awake={} target={:?} active={active_ids:?}",
+            show.media_controls_focused,
+            show.media_controls_clip,
+            pointer_awake,
+            target.as_ref().map(|(id, _, _)| *id)
+        );
         if let Some((id, clip, rect)) = target {
             let target = MediaBarTarget { id, clip: &clip, rect, has_other_media: has_other_active_media(&active_ids, id) };
             let (focused, next_media) = media_bar(app, ui, doc, doc_uid, target);
@@ -476,9 +484,22 @@ fn media_controls(app: &mut SlideApp, ui: &mut Ui, show: &mut Show, doc: &Presen
                 show.media_controls_focused = focused;
                 show.media_controls_clip = focused.then_some(id);
             }
+            #[cfg(test)]
+            eprintln!(
+                "media-controls result target={:?} active={:?} next={} returned-focus={} stored-clip={:?} stored-focus={} reset={}",
+                id,
+                active_ids,
+                next_media,
+                focused,
+                show.media_controls_clip,
+                show.media_controls_focused,
+                if next_media { "selected-next" } else if focused { "kept-focused-target" } else { "focus-not-reported" }
+            );
         } else {
             show.media_controls_focused = false;
             show.media_controls_clip = None;
+            #[cfg(test)]
+            eprintln!("media-controls result target=None active={active_ids:?} stored-clip=None stored-focus=false reset=no-target");
         }
     }
     let gifs = app.media.gifs(doc_uid, doc, show.state.slide, now, &app.session.gif_paused);
@@ -542,12 +563,26 @@ fn media_bar(app: &mut SlideApp, ui: &mut Ui, doc: &Presentation, doc_uid: u64, 
         app.media.set_volume(doc_uid, doc, id, volume);
     }
     let next = craft::ui::buttons::Button::new(craft::ui::runtime::env::Word::plain("Next media")).enabled(has_other_media).show(&mut child);
-    let next_media = craft::ui::contract::clicked(&next)
-        || (next.has_focus()
-            && ui.ctx().input_mut(|input| {
-                input.consume_key(egui::Modifiers::NONE, egui::Key::Enter) || input.consume_key(egui::Modifiers::NONE, egui::Key::Space)
-            }));
-    (result.response.has_focus() || mute.has_focus() || volume.response.has_focus() || next.has_focus(), next_media)
+    let next_clicked = craft::ui::contract::clicked(&next);
+    let next_focused = next.has_focus();
+    let keyboard_enter = !next_clicked && next_focused && ui.ctx().input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+    let keyboard_space = !next_clicked
+        && !keyboard_enter
+        && next_focused
+        && ui.ctx().input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space));
+    let next_media = next_clicked || keyboard_enter || keyboard_space;
+    #[cfg(test)]
+    eprintln!(
+        "media-bar id={:?} other={} button-focus={} pointer-click={} enter-fallback={} space-fallback={} routed-next={}",
+        id,
+        has_other_media,
+        next_focused,
+        next_clicked,
+        keyboard_enter,
+        keyboard_space,
+        next_media
+    );
+    (result.response.has_focus() || mute.has_focus() || volume.response.has_focus() || next_focused, next_media)
 }
 
 fn begin_show(show: &mut Show, doc: &Presentation, now: f64) {

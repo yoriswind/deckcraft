@@ -8,13 +8,13 @@ permissions:
 
 jobs:
   exact-media-regression:
-    name: Keyboard and pointer media selection
+    name: Keyboard and pointer media activation trace
     if: github.repository == 'yoriswind/deckcraft' && github.ref == 'refs/heads/codex/deckcraft-3114-focused-media'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      CANDIDATE_MERGE: d00cb1c3b4569a8a5e165d7338d79e4227f102c0
-      CANDIDATE_TREE: 8982aeab2b73ac2d2ae05f83a909992a66ccd8b7
+      CANDIDATE_MERGE: 988786c2dfbca81c0b88207ac8a31726e0b78719
+      CANDIDATE_TREE: cfe849cedfc09d59065a5b3372903897bf1b97fb
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@v2.22.4
@@ -47,11 +47,11 @@ jobs:
           {
             printf 'CRAFT_FONTS_DIR=%s/craft-fonts\n' "$GITHUB_WORKSPACE"
             printf 'CRAFT_I18N_DIR=%s/craft-i18n\n' "$GITHUB_WORKSPACE"
-            printf 'CRAFT_FONTS_REQUIRED=1\nCRAFT_I18N_REQUIRED=1\nRUSTUP_TOOLCHAIN=1.95.0\n'
+            printf 'CRAFT_FONTS_REQUIRED=1\nCRAFT_I18N_REQUIRED=1\nRUSTUP_TOOLCHAIN=1.100.1\n'
           } >> "$GITHUB_ENV"
           sudo apt-get -q update
           sudo apt-get -q install -y --no-install-recommends libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
-          rustup toolchain install 1.95.0 --profile minimal --no-self-update --component rustfmt
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update --component rustfmt
       - name: Run keyboard and pointer comparators
         shell: bash
         run: |
