@@ -558,11 +558,6 @@ fn focused_volume_controls_are_keyboard_reachable_without_a_pointer() {
         let show = harness.state().show.as_ref().unwrap();
         eprintln!("keyboard event clip={:?} focused={}", show.media_controls_clip, show.media_controls_focused);
     }
-    harness.run_steps(1);
-    {
-        let show = harness.state().show.as_ref().unwrap();
-        eprintln!("keyboard next-pass clip={:?} focused={}", show.media_controls_clip, show.media_controls_focused);
-    }
     super::ui::trace_media_controls(false);
     assert_eq!(harness.state().show.as_ref().unwrap().state.slide, 0, "activating Next media does not advance the slideshow");
     assert_eq!(harness.state().show.as_ref().unwrap().media_controls_clip, Some(second_id), "keyboard reaches the other active clip");
@@ -578,8 +573,6 @@ fn next_media_pointer_click_selects_other_active_clip() {
 
     let (mut harness, _, second_id) = show_with_two_live_clips();
     super::ui::trace_media_controls(true);
-    harness.get_by_label("Next media").hover();
-    harness.run_steps(1);
     {
         let show = harness.state().show.as_ref().unwrap();
         eprintln!("pointer pre-click clip={:?} focused={}", show.media_controls_clip, show.media_controls_focused);

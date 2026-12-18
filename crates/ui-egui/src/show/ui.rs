@@ -636,18 +636,18 @@ fn media_bar(app: &mut SlideApp, ui: &mut Ui, doc: &Presentation, doc_uid: u64, 
     let next = if focus_handoff { next.request_focus(craft::ui::runtime::focus::FocusRequest::Take) } else { next };
     let next = next.show(&mut child);
     let next_clicked = craft::ui::contract::clicked(&next);
-    let next_focused = next.has_focus();
-    let keyboard_enter = !next_clicked && next_focused && ui.ctx().input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+    let keyboard_enter = !next_clicked && next.has_focus() && ui.ctx().input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
     let keyboard_space = !next_clicked
         && !keyboard_enter
-        && next_focused
+        && next.has_focus()
         && ui.ctx().input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Space));
     let next_media = next_clicked || keyboard_enter || keyboard_space;
+    let next_focused = next.has_focus();
     #[cfg(test)]
     if media_control_trace_enabled() {
         eprintln!(
             concat!(
-                "pass={} target={:?} handoff={} widget={} rect={:?} focus={} click={} enter={} space={} ",
+                "pass={} target={:?} handoff={} widget={:?} rect={:?} focus={} click={} enter={} space={} ",
                 "next={} egui-focus={:?} framework-focus={:?} pointer={:?} delta={:?}"
             ),
             ui.ctx().current_pass_index(),
