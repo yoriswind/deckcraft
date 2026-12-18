@@ -8,13 +8,13 @@ permissions:
 
 jobs:
   exact-media-regression:
-    name: Trace registered focus and pointer geometry at media handoff
+    name: Media selection with toolkit focus and real exit controls
     if: github.repository == 'yoriswind/deckcraft' && github.ref == 'refs/heads/codex/deckcraft-3114-focused-media'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      CANDIDATE_MERGE: c6f1baadb5de3f5c9de0a17fd27df3eae2a02915
-      CANDIDATE_TREE: b83248f6a98014024bb27a68dc6160457c14ec04
+      CANDIDATE_MERGE: 082c067a9aadbedb6f549300f6764f35d15b74c6
+      CANDIDATE_TREE: 387e0ba2b17b4f91ba36d678fbd60cb23bd13ae1
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@v2.22.4
@@ -52,7 +52,10 @@ jobs:
           sudo apt-get -q update
           sudo apt-get -q install -y --no-install-recommends libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
           rustup toolchain install 1.100.1 --profile minimal --no-self-update --component rustfmt
-      - name: Trace the exact keyboard and pointer counterexamples
+      - name: Check formatting on the validated tree
+        shell: bash
+        run: cargo fmt --all -- --check
+      - name: Verify keyboard and pointer clip selection, focus exit and inactive controls
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$CANDIDATE_MERGE"
@@ -64,7 +67,9 @@ jobs:
           failed=0
           for test in \
             show::tests::focused_volume_controls_are_keyboard_reachable_without_a_pointer \
-            show::tests::next_media_pointer_click_selects_other_active_clip
+            show::tests::next_media_pointer_click_selects_other_active_clip \
+            show::tests::next_media_from_an_inactive_clip_selects_the_first_active_clip \
+            show::tests::media_controls_hide_when_pointer_is_idle
           do
             out="$RUNNER_TEMP/deckcraft-media-proof.log"
             echo "::group::$test"
@@ -76,6 +81,3 @@ jobs:
             echo '::endgroup::'
           done
           test "$failed" -eq 0
-      - name: Check formatting on the validated tree
-        shell: bash
-        run: cargo fmt --all -- --check

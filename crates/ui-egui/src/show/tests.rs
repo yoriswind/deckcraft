@@ -534,7 +534,6 @@ fn focused_volume_controls_are_keyboard_reachable_without_a_pointer() {
     use egui_kittest::kittest::Queryable;
 
     let (mut harness, id, second_id) = show_with_two_live_clips();
-    super::ui::trace_media_controls(true);
     let volume = harness.query_by_label("Volume").expect("active clip exposes its volume slider without a pointer");
     assert!(harness.query_by_label("Mute").is_some());
 
@@ -550,17 +549,8 @@ fn focused_volume_controls_are_keyboard_reachable_without_a_pointer() {
     harness.key_press(egui::Key::Tab);
     harness.run_steps(1);
     assert!(harness.query_by_label("Next media").is_some_and(|node| node.is_focused()), "Tab reaches the next-clip control");
-    {
-        let show = harness.state().show.as_ref().unwrap();
-        eprintln!("keyboard pre-enter clip={:?} focused={}", show.media_controls_clip, show.media_controls_focused);
-    }
     harness.key_press(egui::Key::Enter);
     harness.run_steps(1);
-    {
-        let show = harness.state().show.as_ref().unwrap();
-        eprintln!("keyboard event clip={:?} focused={}", show.media_controls_clip, show.media_controls_focused);
-    }
-    super::ui::trace_media_controls(false);
     assert_eq!(harness.state().show.as_ref().unwrap().state.slide, 0, "activating Next media does not advance the slideshow");
     assert_eq!(harness.state().show.as_ref().unwrap().media_controls_clip, Some(second_id), "keyboard reaches the other active clip");
     assert!(harness.state().show.as_ref().unwrap().media_controls_focused, "clip change retains keyboard focus");
@@ -574,33 +564,15 @@ fn next_media_pointer_click_selects_other_active_clip() {
     use egui_kittest::kittest::Queryable;
 
     let (mut harness, _, second_id) = show_with_two_live_clips();
-    super::ui::trace_media_controls(true);
-    {
-        let show = harness.state().show.as_ref().unwrap();
-        eprintln!("pointer pre-click clip={:?} focused={}", show.media_controls_clip, show.media_controls_focused);
-    }
     harness.get_by_label("Next media").click();
     harness.run_steps(1);
-    {
-        let show = harness.state().show.as_ref().unwrap();
-        eprintln!("pointer click clip={:?} focused={}", show.media_controls_clip, show.media_controls_focused);
-    }
     assert_eq!(harness.state().show.as_ref().unwrap().state.slide, 0, "pointer activation does not advance the slideshow");
     assert_eq!(harness.state().show.as_ref().unwrap().media_controls_clip, Some(second_id), "pointer activation selects the other active clip");
     harness.get_by_label("Next media").hover();
     harness.run_steps(1);
-    {
-        let show = harness.state().show.as_ref().unwrap();
-        eprintln!("pointer in-bar clip={:?} focused={}", show.media_controls_clip, show.media_controls_focused);
-    }
     assert!(harness.state().show.as_ref().unwrap().media_controls_focused, "pointer movement within the selected bar preserves focus");
     harness.event(egui::Event::PointerMoved(pos2(0.0, 0.0)));
     harness.run_steps(1);
-    {
-        let show = harness.state().show.as_ref().unwrap();
-        eprintln!("pointer leave clip={:?} focused={}", show.media_controls_clip, show.media_controls_focused);
-    }
-    super::ui::trace_media_controls(false);
     assert!(!harness.state().show.as_ref().unwrap().media_controls_focused, "moving the pointer away leaves the selected bar");
 }
 
