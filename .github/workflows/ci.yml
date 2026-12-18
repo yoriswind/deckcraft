@@ -8,13 +8,13 @@ permissions:
 
 jobs:
   exact-media-regression:
-    name: Media selection with toolkit focus and real exit controls
+    name: Media UI and editor controls on current Main
     if: github.repository == 'yoriswind/deckcraft' && github.ref == 'refs/heads/codex/deckcraft-3114-focused-media'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      CANDIDATE_MERGE: 2b4eba016a2eb62479a4fee669971bbb089ac6f8
-      CANDIDATE_TREE: bed078892c579850a898a7f304389c93a5c44bee
+      CANDIDATE_MERGE: 89cd0ace84117406aea2e9e271dca3372489703e
+      CANDIDATE_TREE: 55d67f7ab4374b96e906d2bb67af3f4a8c53f9b0
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@v2.22.4
@@ -55,7 +55,7 @@ jobs:
       - name: Check formatting on the validated tree
         shell: bash
         run: cargo fmt --all -- --check
-      - name: Verify keyboard and pointer clip selection, focus exit and inactive controls
+      - name: Verify actual-pointer edges and retained editor and slide-show controls
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$CANDIDATE_MERGE"
@@ -69,7 +69,11 @@ jobs:
             show::tests::focused_volume_controls_are_keyboard_reachable_without_a_pointer \
             show::tests::next_media_pointer_click_selects_other_active_clip \
             show::tests::next_media_from_an_inactive_clip_selects_the_first_active_clip \
-            show::tests::media_controls_hide_when_pointer_is_idle
+            show::tests::media_controls_hide_when_pointer_is_idle \
+            media::tests::live_mute_restores_each_clip_last_audible_volume \
+            media::tests::resume_uses_new_authored_volume_until_the_live_control_overrides_it \
+            canvas::media_bar_tests::a_clip_played_then_deselected_in_the_same_batch_stops \
+            canvas::media_bar_tests::a_clip_played_in_the_same_batch_as_a_slide_change_keeps_playing
           do
             out="$RUNNER_TEMP/deckcraft-media-proof.log"
             echo "::group::$test"
