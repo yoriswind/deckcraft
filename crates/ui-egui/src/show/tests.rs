@@ -491,10 +491,7 @@ fn media_controls_hide_when_pointer_is_idle() {
     assert!(at < 5.0, "the click did not seek along the timeline, position {at}");
 }
 
-#[test]
-fn focused_volume_controls_are_keyboard_reachable_without_a_pointer() {
-    use egui_kittest::kittest::Queryable;
-
+fn show_with_two_live_clips() -> (egui_kittest::Harness<'static, SlideApp>, ShapeId, ShapeId) {
     let (mut harness, id, _) = show_with_clip();
     let second_id = ShapeId(id.0 + 1);
     harness
@@ -527,6 +524,14 @@ fn focused_volume_controls_are_keyboard_reachable_without_a_pointer() {
     harness.state_mut().media.play(uid, &doc, second_id, &second, None, crate::media::Owner::Show);
     harness.event(egui::Event::PointerGone);
     harness.run_steps(2);
+    (harness, id, second_id)
+}
+
+#[test]
+fn focused_volume_controls_are_keyboard_reachable_without_a_pointer() {
+    use egui_kittest::kittest::Queryable;
+
+    let (mut harness, id, second_id) = show_with_two_live_clips();
     let volume = harness.query_by_label("Volume").expect("active clip exposes its volume slider without a pointer");
     assert!(harness.query_by_label("Mute").is_some());
 
@@ -547,7 +552,18 @@ fn focused_volume_controls_are_keyboard_reachable_without_a_pointer() {
         .into_iter()
         .filter(|id| harness.state().media.status(*id).is_some_and(|status| status.state != deckcraft_media::PlayState::Ended))
         .collect();
+    let show = harness.state().show.as_ref().unwrap();
+    let doc = harness.state().session.active().unwrap().doc.clone();
+    let hidden = super::media::current_hidden(show, &doc, show.state.slide);
+    let env = craft::ui::runtime::env::Env::of_root(&harness.ctx);
+    let height = media_bar_height(&harness.ctx, &env);
+    let rendered_ids: Vec<_> = slide_media_bars(show.view, &doc, show.state.slide, height, &hidden)
+        .into_iter()
+        .filter(|(id, _, _, _)| harness.state().media.status(*id).is_some_and(|status| status.state != deckcraft_media::PlayState::Ended))
+        .map(|(id, _, _, _)| id)
+        .collect();
     assert_eq!(active_ids.as_slice(), &[id, second_id], "both clips active immediately before Enter");
+    assert_eq!(rendered_ids.as_slice(), &[id, second_id], "both active clips have visible bars in the current view");
     assert_eq!(harness.state().show.as_ref().unwrap().media_controls_clip, Some(id), "first clip is mounted before Enter");
     harness.key_press(egui::Key::Enter);
     harness.run_steps(1);
@@ -563,6 +579,17 @@ fn focused_volume_controls_are_keyboard_reachable_without_a_pointer() {
         harness.query_by_label("Next media").is_some_and(|node| node.is_focused())
     );
     assert!(harness.state().show.as_ref().unwrap().media_controls_focused, "clip change retains focus");
+}
+
+#[test]
+fn next_media_pointer_click_selects_other_active_clip() {
+    use egui_kittest::kittest::Queryable;
+
+    let (mut harness, _, second_id) = show_with_two_live_clips();
+    harness.get_by_label("Next media").click();
+    harness.run_steps(1);
+    assert_eq!(harness.state().show.as_ref().unwrap().state.slide, 0, "pointer activation does not advance the slideshow");
+    assert_eq!(harness.state().show.as_ref().unwrap().media_controls_clip, Some(second_id), "pointer activation selects the other active clip");
 }
 
 #[test]
