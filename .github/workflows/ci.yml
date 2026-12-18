@@ -47,11 +47,11 @@ jobs:
           {
             printf 'CRAFT_FONTS_DIR=%s/craft-fonts\n' "$GITHUB_WORKSPACE"
             printf 'CRAFT_I18N_DIR=%s/craft-i18n\n' "$GITHUB_WORKSPACE"
-            printf 'CRAFT_FONTS_REQUIRED=1\nCRAFT_I18N_REQUIRED=1\nRUSTUP_TOOLCHAIN=1.95.0\n'
+            printf 'CRAFT_FONTS_REQUIRED=1\nCRAFT_I18N_REQUIRED=1\nRUSTUP_TOOLCHAIN=1.100.1\n'
           } >> "$GITHUB_ENV"
           sudo apt-get -q update
           sudo apt-get -q install -y --no-install-recommends libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
-          rustup toolchain install 1.95.0 --profile minimal --no-self-update --component rustfmt --component clippy
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update --component rustfmt --component clippy
       - name: Verify the exact candidate
         shell: bash
         run: |
@@ -60,6 +60,7 @@ jobs:
           test -z "$(git status --porcelain --untracked-files=no)"
           printf 'Tested commit %s; tree %s\n' "$CANDIDATE_MERGE" "$CANDIDATE_TREE"
           rustc -Vv
+          test "$(rustc -V | cut -d ' ' -f 2)" = 1.100.1
       - name: Check the settings and engine compile and Clippy boundary
         shell: bash
         run: cargo clippy --locked -p deckcraft-engine -p deckcraft-ui-egui --all-targets -- -D warnings
