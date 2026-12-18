@@ -89,6 +89,16 @@ pub(crate) fn ui_fonts() -> craft::ui::fonts::UiFonts<'static> {
 }
 
 impl SlideApp {
+    pub(crate) fn save_slide_size_preset(&mut self, name: String, width: f64, height: f64) {
+        let presets = &mut self.session.prefs.slide_size_presets;
+        if let Some(existing) = presets.iter_mut().find(|(saved, _, _)| saved.eq_ignore_ascii_case(&name)) {
+            *existing = (name, width, height);
+        } else if presets.len() < 100 {
+            presets.push((name, width, height));
+        }
+        self.sync_settings();
+    }
+
     /// Installs one window's runtime, fonts, host services and persisted preferences.
     pub fn new(ctx: &egui::Context, platform: Platform) -> Result<Self, AppError> {
         crate::icons::register();
