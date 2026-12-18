@@ -83,7 +83,8 @@ jobs:
               source = source.replace(old, new)
           f.write_text(source)
           PY
-          cargo metadata --format-version 1 > "$RUNNER_TEMP/deckcraft-3098-cargo-metadata.json"
+          cargo update -p zip@9.1.0 --precise 9.8.2
+          cargo metadata --locked --format-version 1 > "$RUNNER_TEMP/deckcraft-3098-cargo-metadata.json"
           python3 - "$RUNNER_TEMP/deckcraft-3098-original.lock" <<'PY'
           import os
           import pathlib
@@ -92,6 +93,9 @@ jobs:
           def read(path):
               return tomllib.loads(pathlib.Path(path).read_text())["package"]
           packages = read("Cargo.lock")
+          provider_zip = [p for p in packages if p["name"] == "zip" and p["version"].startswith("9.")]
+          assert [(p["version"], p["checksum"]) for p in provider_zip] == [("9.8.2", "2d8dbe089cf6b0448b78f5fc50139ab5aaa40d08ac07cdc1baf2c13add35fcce")]
+          print("Test-only provider ZIP matches the official provider lock: 9.8.2")
           for repo, pin in (("craft-libs", "VALIDATION_CRAFT_REV"), ("egui", "VALIDATION_EGUI_REV")):
               revisions = {x["source"].rsplit("#", 1)[-1] for x in packages if "github.com/storytold/" + repo in x.get("source", "")}
               assert revisions == {os.environ[pin]}, (repo, revisions)
