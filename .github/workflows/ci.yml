@@ -14,8 +14,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      CANDIDATE_MERGE: 75c83cc1a1126159100bf2514ed2d03859d7e323
-      CANDIDATE_TREE: ab370f079dd5af7d11b960102e5f31c2227f49e5
+      CANDIDATE_MERGE: 0d9c601aa925bd47a5d824a31456143144b211fd
+      CANDIDATE_TREE: aaa055af5f410e02abafa54d19f7789d115fb85e
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@v2.22.4
@@ -62,7 +62,7 @@ jobs:
           media=crates/ui-egui/src/media/trim_preview.rs
           dialog=crates/ui-egui/src/dialogs/trim.rs
           test "$(git rev-parse HEAD:"$media")" = 26ea6b25854c8b3ff8f9e4197724b59581d241be
-          test "$(git rev-parse HEAD:"$dialog")" = cd7649ccc504cb07d45e0b8cbdc63c83cfaab247
+          test "$(git rev-parse HEAD:"$dialog")" = 487c899012d516262354d27d46abbcb1a816e500
           test -z "$(git status --porcelain --untracked-files=no)"
           trap 'git restore --source=HEAD --worktree -- "$media"' EXIT
           cargo fmt --all -- --check
