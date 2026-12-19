@@ -1,141 +1,101 @@
-name: DeckCraft #2971 exact plain libtest
+name: DeckCraft #2971 plain libtest capture
 
+# Quality gates for every push to main and every pull request (`cargo xtask ci`), through the
+# suite's shared gate workflow in craft-common-actions.
 on:
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# A newer push to a PR branch cancels its older run; every push to main runs to the end.
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  exact-plain-libtest:
-    name: Exact head and unmatched child filter
-    if: github.repository == 'yoriswind/deckcraft' && github.ref == 'refs/heads/codex/deckcraft-2971-plain-libtest'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
+  # Keep the early manifest preflight separate from the reusable workflow. The shared gate
+  # also runs with require-craft-fonts: true, so the build script enforces actual required faces.
+  # Keep this pin identical to gate, freebsd.yml and release.yml.
+  font-pin:
+    runs-on: ubuntu-latest
     env:
-      PR_HEAD: 562f5e79917e556294f3b1b2ed298a9934d483de
-      SHORT_TEST: ui_soak_tests::ui_soak_random_input_keeps_the_app_sound
-      COMPLETE: DeckCraft isolated UI soak completed
+      # Same craft-fonts commit as release.yml.
+      CRAFT_FONTS_REF: 37827adc41fd165f9a9234ac40f94dbad353aa69
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@v2.22.4
         with:
           egress-policy: audit
-      - name: Check out exact PR source
-        uses: actions/checkout@v7.0.1
-        with:
-          ref: 562f5e79917e556294f3b1b2ed298a9934d483de
-          persist-credentials: false
-      - name: Check out the project font pin
+      - name: Check out craft-fonts
         uses: actions/checkout@v7.0.1
         with:
           repository: storytold/craft-fonts
-          ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
+          ref: ${{ env.CRAFT_FONTS_REF }}
           path: craft-fonts
-          persist-credentials: false
-      - name: Check out the project translation pin
-        uses: actions/checkout@v7.0.1
-        with:
-          repository: storytold/craft-i18n
-          ref: bfed1eb8df6f6fa9afe6e1c6b4683e110fd9560d
-          path: craft-i18n
-          persist-credentials: false
-      - name: Set up the Ubuntu library test
-        shell: bash
+      - name: Font pin gate
+        env:
+          # The only pin allowed to predate the reviewed Chinese manifest. It is a sentinel, not
+          # a proposed future SHA; update it together with all three workflow pins.
+          PENDING_CRAFT_FONTS_PIN: 43913056ce82a3fdad0ef69f6b88d1dc922a8104
         run: |
-          test "$(git -C craft-fonts rev-parse HEAD)" = 37827adc41fd165f9a9234ac40f94dbad353aa69
-          test "$(git -C craft-i18n rev-parse HEAD)" = "$(tr -d '[:space:]' < craft-i18n.rev)"
-          {
-            printf 'CRAFT_FONTS_DIR=%s/craft-fonts\n' "$GITHUB_WORKSPACE"
-            printf 'CRAFT_I18N_DIR=%s/craft-i18n\n' "$GITHUB_WORKSPACE"
-            printf 'CRAFT_FONTS_REQUIRED=1\nCRAFT_I18N_REQUIRED=1\nRUSTUP_TOOLCHAIN=1.95.0\n'
-          } >> "$GITHUB_ENV"
-          sudo apt-get -q update
-          sudo apt-get -q install -y --no-install-recommends libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
-          rustup toolchain install 1.95.0 --profile minimal --no-self-update
-      - name: Confirm exact source and run short soak through plain libtest
-        shell: bash
-        run: |
-          test "$(git rev-parse HEAD)" = "$PR_HEAD"
-          test -z "$(git status --porcelain --untracked-files=no)"
-          echo "Tested source: $(git rev-parse HEAD)"
-          echo "Tested tree: $(git rev-parse HEAD^{tree})"
-          echo "Lockfile blob: $(git rev-parse HEAD:Cargo.lock)"
-          rustc -Vv
-          unset NEXTEST DECKCRAFT_UI_SOAK_ALONE DECKCRAFT_UI_SOAK_STEPS DECKCRAFT_UI_SOAK_SEED
-          out="$RUNNER_TEMP/deckcraft-2971-matched.log"
-          cargo test --locked -p deckcraft-ui-egui --lib "$SHORT_TEST" -- --exact --nocapture 2>&1 | tee "$out"
-          grep -F 'test result: ok. 1 passed; 0 failed' "$out"
-          grep -E '^ui soak seed 3: memory [0-9]+ -> [0-9]+ MiB$' "$out"
-          grep -E '^ui soak seed 12648430: memory [0-9]+ -> [0-9]+ MiB$' "$out"
-          echo 'Both seeds returned RSS through the isolated child path.'
-      - name: Prove zero-match child exit and parent marker assertion
-        shell: bash
-        run: |
-          test "$(git rev-parse HEAD)" = "$PR_HEAD"
-          test -z "$(git status --porcelain --untracked-files=no)"
-          unset NEXTEST DECKCRAFT_UI_SOAK_ALONE DECKCRAFT_UI_SOAK_STEPS DECKCRAFT_UI_SOAK_SEED
-          file=crates/ui-egui/src/ui_soak_tests.rs
-          python3 - "$file" <<'PY'
-          from pathlib import Path
-          import sys
-
-          file = Path(sys.argv[1])
-          source = file.read_bytes()
-          old = b'&format!("{module}::{test}")'
-          new = b'&format!("{module}::{test}_no_match_control")'
-          assert source.count(old) == 1
-          file.write_bytes(source.replace(old, new))
-          PY
-          test "$(git diff --name-only)" = "$file"
-          git diff --check
-          git diff -- "$file"
-          messages="$RUNNER_TEMP/deckcraft-2971-build.jsonl"
-          cargo test --locked -p deckcraft-ui-egui --lib --no-run --message-format=json > "$messages"
-          binary="$(python3 - "$messages" <<'PY'
-          import json
-          import sys
-
-          matches = []
-          with open(sys.argv[1], encoding="utf-8") as lines:
-              for line in lines:
-                  entry = json.loads(line)
-                  if (
-                      entry.get("reason") == "compiler-artifact"
-                      and entry.get("target", {}).get("name") == "deckcraft_ui_egui"
-                      and entry.get("profile", {}).get("test")
-                      and entry.get("executable")
-                  ):
-                      matches.append(entry["executable"])
-          assert len(matches) == 1, matches
-          print(matches[0])
-          PY
-          )"
-          test -x "$binary"
-          child="$RUNNER_TEMP/deckcraft-2971-unmatched-child.log"
-          child_exit=0
-          DECKCRAFT_UI_SOAK_ALONE=ui_soak_random_input_keeps_the_app_sound \
-            "$binary" --exact "$SHORT_TEST"_no_match_control --include-ignored --test-threads=1 --nocapture \
-            > "$child" 2>&1 || child_exit=$?
-          cat "$child"
-          printf 'Standalone unmatched child exit: %s\n' "$child_exit"
-          test "$child_exit" -eq 0
-          grep -F 'running 0 tests' "$child"
-          if grep -Fq "$COMPLETE" "$child"; then
-            echo 'The unmatched child unexpectedly emitted the completion marker.'
+          manifest="$GITHUB_WORKSPACE/craft-fonts/fonts/simplified-chinese-manifest.txt"
+          if [ -f "$manifest" ]; then
+            echo "craft-fonts pin carries the reviewed simplified-Chinese manifest."
+          elif [ "$CRAFT_FONTS_REF" = "$PENDING_CRAFT_FONTS_PIN" ]; then
+            echo "::warning title=craft-fonts pin pending::The pinned craft-fonts commit has no fonts/simplified-chinese-manifest.txt, so CJK checks may skip. Advance ci.yml, freebsd.yml and release.yml together to the reviewed immutable SHA before claiming shipped Chinese fonts."
+          else
+            echo "::error title=craft-fonts pin missing Chinese manifest::CRAFT_FONTS_REF advanced past the known pending pin ($PENDING_CRAFT_FONTS_PIN) but still has no fonts/simplified-chinese-manifest.txt. Update the pin to the reviewed commit that carries it."
             exit 1
           fi
-          parent="$RUNNER_TEMP/deckcraft-2971-unmatched-parent.log"
-          parent_exit=0
-          "$binary" --exact "$SHORT_TEST" --test-threads=1 --nocapture > "$parent" 2>&1 || parent_exit=$?
-          cat "$parent"
-          printf 'Negative-control parent exit: %s\n' "$parent_exit"
-          test "$parent_exit" -ne 0
-          grep -F 'UI soak ui_soak_random_input_keeps_the_app_sound did not complete in its own process:' "$parent"
-          grep -F 'running 0 tests' "$parent"
-          grep -F 'test result: FAILED. 0 passed; 1 failed' "$parent"
-          if grep -Fq "$COMPLETE" "$parent"; then
-            echo 'The negative-control parent output unexpectedly contained the child completion marker.'
-            exit 1
-          fi
-          echo 'The exact parent rejected a successful zero-match child with no completion marker.'
+
+  gate:
+    if: github.repository == 'yoriswind/deckcraft' && github.ref == 'refs/heads/codex/deckcraft-2971-plain-libtest'
+    needs: font-pin
+    # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      # Same craft-fonts commit as release.yml.
+      craft-fonts-ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
+      require-craft-fonts: true
+      packages: >-
+        libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev
+        libgl1-mesa-dev
+      timeout-minutes: 50
+      cache-save-on-dispatch: false
+      cache-workspace-crates: false
+      command: |
+        set -eo pipefail
+        printf 'Source and wrapper tree %s %s\n' "$(git rev-parse HEAD)" "$(git rev-parse HEAD^{tree})"
+        printf 'Dependency cache entry: %s\n' "${CRAFT_CACHE_RESTORED_ENTRY:-miss}"
+        printf '%s  %s\n' 14fe2f96493b099fc5b95da034dbcf900e7f126ec3a572b2df1d30d6e4d162eb crates/ui-egui/src/ui_soak_tests.rs c751a7140d80b1c60adcc5c86995cbf23ded5101e5f5d6579419fc937d5c5ccf Cargo.lock | sha256sum --check
+        cargo fmt --all -- --check
+        unset NEXTEST DECKCRAFT_UI_SOAK_ALONE DECKCRAFT_UI_SOAK_STEPS DECKCRAFT_UI_SOAK_SEED
+        short=ui_soak_tests::ui_soak_random_input_keeps_the_app_sound
+        long=ui_soak_tests::ui_soak_long
+        out="$RUNNER_TEMP/deckcraft-2971-capture.log"
+
+        echo 'Default short entry with ordinary libtest output capture'
+        cargo test --locked -p deckcraft-ui-egui --lib "$short" -- --exact 2>&1 | tee "$out"
+        grep -F "test $short ... ok" "$out"
+        grep -F 'test result: ok. 1 passed; 0 failed' "$out"
+        if grep -F 'ui soak seed' "$out"; then
+          echo 'Successful child diagnostics appeared without requesting capture output'
+          exit 1
+        fi
+
+        echo 'Long entry still requires explicit opt-in'
+        cargo test --locked -p deckcraft-ui-egui --lib "$long" -- --exact 2>&1 | tee "$out"
+        grep -F "test $long ... ignored" "$out"
+        grep -F 'test result: ok. 0 passed; 0 failed; 1 ignored' "$out"
+
+        echo 'Full default ignored entry under plain libtest with successful output'
+        cargo test --locked -p deckcraft-ui-egui --lib "$long" -- --exact --ignored --show-output 2>&1 | tee "$out"
+        grep -F "test $long ... ok" "$out"
+        grep -F 'test result: ok. 1 passed; 0 failed' "$out"
+        grep -F 'ui soak seed 24301: 3000 actions' "$out"
+        grep -E '^ui soak seed 24301: memory [0-9]+ -> [0-9]+ MiB$' "$out"
+        if grep -F 'DeckCraft isolated UI soak completed' "$out"; then
+          echo 'Internal child completion marker leaked into successful diagnostics'
+          exit 1
+        fi
