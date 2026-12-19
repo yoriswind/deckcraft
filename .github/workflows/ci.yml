@@ -1,4 +1,4 @@
-name: DeckCraft #3126 focused verification
+name: DeckCraft #3098 pinned thumbnail geometry
 
 on:
   workflow_dispatch:
@@ -8,13 +8,13 @@ permissions:
 
 jobs:
   exact-regression:
-    name: Master thumbnail sizing with the exact provider stack
+    name: Measure the current thumbnail cap and preserve selection controls
     if: github.repository == 'yoriswind/deckcraft' && github.ref == 'refs/heads/codex/deckcraft-3098-focused-thumbnail-validation'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      CANDIDATE_MERGE: 67bd700b309929aa36d75fbfe1deee9cd59fadcb
-      CANDIDATE_TREE: a1a6078fe97fa6eeb59164bc51ffb2667b571831
+      CANDIDATE_MERGE: d3681369a88d8610b8a9d2f58a6a4ff300d82245
+      CANDIDATE_TREE: fbad8f9964114991e20d9ec6bced31cce5de5566
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@v2.22.4
@@ -51,73 +51,139 @@ jobs:
           } >> "$GITHUB_ENV"
           sudo apt-get -q update
           sudo apt-get -q install -y --no-install-recommends libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
-          rustup toolchain install 1.100.1 --profile minimal --no-self-update --component rustfmt --component clippy
-      - name: Verify the exact candidate
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+      - name: Measure pinned-SDK resizing and reproduce the wide-dock regression
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$CANDIDATE_MERGE"
           test "$(git rev-parse HEAD^{tree})" = "$CANDIDATE_TREE"
           test -z "$(git status --porcelain --untracked-files=no)"
-          printf 'Tested commit %s; tree %s\n' "$CANDIDATE_MERGE" "$CANDIDATE_TREE"
-          rustc -Vv
-          test "$(rustc -V | cut -d ' ' -f 2)" = 1.100.1
+          echo "Published source $CANDIDATE_MERGE, tree $CANDIDATE_TREE"
+          path=crates/ui-egui/src/panels/thumbs.rs
+          printf '%s  %s\n' f2cff48b8fd2939dc48c6631df8abed3df6dedb57aff99c80915248acfe4da0f "$path" e770e5011c5b94abd1cd790c0d4ce8e9333e7505f0dae6df6622848490f4e9a3 Cargo.toml c751a7140d80b1c60adcc5c86995cbf23ded5101e5f5d6579419fc937d5c5ccf Cargo.lock | sha256sum --check
+          grep -F 'c7f3ca30aba60683533097983e3a3a18eace6348' Cargo.toml > /dev/null
+          grep -F 'c7f3ca30aba60683533097983e3a3a18eace6348' Cargo.lock > /dev/null
 
-      - name: Select the exact provider stack in the disposable runner checkout
-        shell: bash
-        env:
-          OLD_CRAFT_REV: c7f3ca30aba60683533097983e3a3a18eace6348
-          VALIDATION_CRAFT_REV: 2276bff63e69bba1394a90f840d1466b6b3eeeeb
-          OLD_EGUI_REV: 07c20531f89717e461c0f387dd1f9649553f9321
-          VALIDATION_EGUI_REV: 131f0f905fe8836407e92f2d7a3628133e2bcb6e
-        run: |
-          cp Cargo.lock "$RUNNER_TEMP/deckcraft-3098-original.lock"
+          trap 'git restore -- "$path"' EXIT
           python3 - <<'PY'
-          import os
           from pathlib import Path
-          f = Path("Cargo.toml")
-          source = f.read_text()
-          for before, after, count in (("OLD_CRAFT_REV", "VALIDATION_CRAFT_REV", 20), ("OLD_EGUI_REV", "VALIDATION_EGUI_REV", 14)):
-              old, new = os.environ[before], os.environ[after]
-              assert source.count(old) == count, (before, source.count(old))
-              assert new not in source, after
-              source = source.replace(old, new)
-          f.write_text(source)
+          source = Path("crates/ui-egui/src/panels/thumbs.rs")
+          data = source.read_bytes()
+          point = b'    let size = ThumbSize::Custom(ThumbPoints::new(points));\n'
+          instrumented = b'    let size = ThumbSize::Custom(ThumbPoints::new(points));\n    #[cfg(test)]\n    eprintln!("Master dock available={:.3} requested={} pinned={}", ui.available_width(), points, ThumbPoints::new(points).get());\n'
+          anchor = b"    fn scroll_to_first_thumbnail(h: &mut Harness<'_, Framed>) {"
+          if data.count(point) != 1 or data.count(anchor) != 1:
+              raise SystemExit("Expected exact #3098 source and test context")
+          fixture = b'''\
+              /// Master thumbnails retain their accessible names and hierarchy while fitting the resized pane.
+              #[test]
+              fn master_pane_above_cap_geometry_on_pinned_sdk() -> Result<(), String> {
+                  let mut session = slides(2)?;
+                  session.execute("view.slideMaster", &json!({"master": 0})).map_err(|error| error.to_string())?;
+                  let mut h = editor(session, 900.0);
+                  let master = &deck(&h)?.doc.masters[0];
+                  let master_name = ThumbWords::english().master.fill(&[("name", &master.name)]).to_string();
+                  let layout_name = master.layouts.first().ok_or("the master has a layout")?.name.clone();
+                  let master_rect = h.get_by_role_and_label(Role::TreeItem, &master_name).rect();
+                  let layout_rect = h.get_by_role_and_label(Role::TreeItem, &layout_name).rect();
+                  fn paints_name(shape: &egui::Shape, name: &str, row: Rect) -> bool {
+                      match shape {
+                          egui::Shape::Text(text) => text.galley.job.text == name && row.contains(text.pos),
+                          egui::Shape::Vec(shapes) => shapes.iter().any(|shape| paints_name(shape, name, row)),
+                          _ => false,
+                      }
+                  }
+                  for (name, row) in [(&master_name, master_rect), (&layout_name, layout_rect)] {
+                      assert!(!h.output().shapes.iter().any(|shape| paints_name(&shape.shape, name, row)), "the row does not paint its name");
+                  }
+                  assert!(master_rect.height() > 60.0 && layout_rect.height() > 60.0, "both rows show large thumbnails");
+                  assert!(layout_rect.top() > master_rect.top(), "the layout remains under its master");
+                  h.get_by_role_and_label(Role::TreeItem, &layout_name).click();
+                  h.run_steps(3);
+                  assert_eq!(deck(&h)?.selection.target, Target::Layout { master: 0, layout: 0 });
+                  eprintln!("Wide dock request: 320");
+                  h.state_mut().ui.thumbs_width = 320.0;
+                  h.run_steps(5);
+                  let wide = h.get_by_role_and_label(Role::TreeItem, &layout_name).rect();
+                  eprintln!("Wide dock request: 410");
+                  h.state_mut().ui.thumbs_width = 410.0;
+                  h.run_steps(5);
+                  let wider = h.get_by_role_and_label(Role::TreeItem, &layout_name).rect();
+                  eprintln!("Layout row heights at 320 and 410 points: {:.3} {:.3}", wide.height(), wider.height());
+                  assert!(wider.height() > wide.height(), "the preview grows when pane width exceeds the 100-point base cap");
+                  assert_eq!(deck(&h)?.selection.target, Target::Layout { master: 0, layout: 0 });
+
+                  h.key_press(Key::ArrowUp);
+                  h.run_steps(3);
+                  assert_eq!(deck(&h)?.selection.target, Target::Master { master: 0 });
+                  let resized_layout = h.get_by_role_and_label(Role::TreeItem, &layout_name).rect();
+                  let old_bottom = resized_layout.top() + wide.height();
+                  assert!(resized_layout.bottom() > old_bottom, "the newly exposed part of the layout row remains after selecting the master");
+                  let at = Pos2::new(resized_layout.center().x, (old_bottom + resized_layout.bottom()) / 2.0);
+                  assert!(resized_layout.contains(at) && h.ctx.content_rect().contains(at), "the click is inside the newly exposed visible row");
+                  h.hover_at(at);
+                  h.run_steps(1);
+                  for pressed in [true, false] {
+                      h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+                      h.run_steps(1);
+                  }
+                  h.run_steps(3);
+                  assert_eq!(deck(&h)?.selection.target, Target::Layout { master: 0, layout: 0 });
+
+                  h.state_mut().ui.thumbs_width = 120.0;
+                  h.run_steps(5);
+                  let narrow = h.get_by_role_and_label(Role::TreeItem, &layout_name).rect();
+                  assert!(narrow.height() < layout_rect.height(), "the thumbnail shrinks with the pane");
+                  assert_eq!(deck(&h)?.selection.target, Target::Layout { master: 0, layout: 0 });
+                  h.key_press(Key::ArrowUp);
+                  h.run_steps(3);
+                  assert_eq!(deck(&h)?.selection.target, Target::Master { master: 0 });
+                  h.key_press(Key::ArrowDown);
+                  h.run_steps(3);
+                  assert_eq!(deck(&h)?.selection.target, Target::Layout { master: 0, layout: 0 });
+                  Ok(())
+              }
+
+          '''
+          source.write_bytes(data.replace(point, instrumented, 1).replace(anchor, fixture + anchor, 1))
           PY
-          cargo update -p zip@9.1.0 --precise 9.8.2
-          cargo metadata --locked --format-version 1 > "$RUNNER_TEMP/deckcraft-3098-cargo-metadata.json"
-          python3 - "$RUNNER_TEMP/deckcraft-3098-original.lock" <<'PY'
-          import os
-          import pathlib
-          import sys
-          import tomllib
-          def read(path):
-              return tomllib.loads(pathlib.Path(path).read_text())["package"]
-          packages = read("Cargo.lock")
-          provider_zip = [p for p in packages if p["name"] == "zip" and p["version"].startswith("9.")]
-          assert [(p["version"], p["checksum"]) for p in provider_zip] == [("9.8.2", "2d8dbe089cf6b0448b78f5fc50139ab5aaa40d08ac07cdc1baf2c13add35fcce")]
-          print("Test-only provider ZIP matches the official provider lock: 9.8.2")
-          for repo, pin in (("craft-libs", "VALIDATION_CRAFT_REV"), ("egui", "VALIDATION_EGUI_REV")):
-              revisions = {x["source"].rsplit("#", 1)[-1] for x in packages if "github.com/storytold/" + repo in x.get("source", "")}
-              assert revisions == {os.environ[pin]}, (repo, revisions)
-              print(f"Test-only {repo} revision: {os.environ[pin]}")
-          before = {(x["name"], x["version"]) for x in read(sys.argv[1])}
-          after = {(x["name"], x["version"]) for x in packages}
-          print("Resolved package versions added:", sorted(after - before))
-          print("Resolved package versions removed:", sorted(before - after))
-          PY
-          test "$(git diff --name-only)" = "$(printf 'Cargo.lock\nCargo.toml')"
+          test "$(git diff --name-only)" = "$path"
           git diff --check
-      - name: Run both thumbnail regression controls
-        shell: bash
-        run: |
+          printf '%s  %s\n' bb258b6de0453d2f2874dfc68a17e3e25a32218b3e82165279d4f8f7af5554a3 "$path" e770e5011c5b94abd1cd790c0d4ce8e9333e7505f0dae6df6622848490f4e9a3 Cargo.toml c751a7140d80b1c60adcc5c86995cbf23ded5101e5f5d6579419fc937d5c5ccf Cargo.lock | sha256sum --check
+
           unset NEXTEST
-          for test in \
-            panels::thumbs::tests::master_thumbnail_widths_grow_beyond_the_shared_cap \
-            panels::thumbs::tests::master_pane_thumbnails_keep_names_and_select_layouts
-          do
-            log="$RUNNER_TEMP/${test##*:}.log"
-            cargo test --locked -p deckcraft-ui-egui --lib "$test" -- --exact --nocapture 2>&1 | tee "$log"
-            grep -F "test $test ... ok" "$log"
-            grep -F "test result: ok. 1 passed; 0 failed" "$log"
-          done
-          cargo fmt --all -- --check
+          positive="panels::thumbs::tests::master_pane_thumbnails_keep_names_and_select_layouts"
+          target="panels::thumbs::tests::master_pane_above_cap_geometry_on_pinned_sdk"
+          out="$RUNNER_TEMP/deckcraft-3098-baseline.log"
+          cargo test --locked -p deckcraft-ui-egui --lib "$positive" -- --exact --nocapture 2>&1 | tee "$out"
+          grep -F "test $positive ... ok" "$out"
+          grep -F 'test result: ok. 1 passed; 0 failed' "$out"
+
+          set +e
+          cargo test --locked -p deckcraft-ui-egui --lib "$target" -- --exact --nocapture 2>&1 | tee "$out"
+          result=("${PIPESTATUS[@]}")
+          set -e
+          test "${result[0]}" -eq 101
+          test "${result[1]}" -eq 0
+          grep -F "test $target ... FAILED" "$out"
+          grep -F 'test result: FAILED. 0 passed; 1 failed' "$out"
+          grep -F 'crates/ui-egui/src/panels/thumbs.rs:501:9' "$out"
+          python3 - "$out" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          log = Path(sys.argv[1]).read_text()
+          first, second = log.split("Wide dock request: 320\n", 1)[1].split("Wide dock request: 410\n", 1)
+          pattern = r"Master dock available=([0-9.]+) requested=([0-9]+) pinned=([0-9]+)"
+          (_, wide_requested, wide_pinned) = (wide := re.findall(pattern, first)[-1])
+          (_, wider_requested, wider_pinned) = (wider := re.findall(pattern, second)[-1])
+          match = re.search(r"Layout row heights at 320 and 410 points: ([0-9.]+) ([0-9.]+)", second)
+          assert match is not None
+          first_height, second_height = map(float, match.groups())
+          assert float(wider[0]) > float(wide[0]), (wide, wider)
+          assert int(wider_requested) > int(wide_requested) > 100, (wide, wider)
+          assert wide_pinned == wider_pinned == "100", (wide, wider)
+          assert first_height > 0.0 and abs(first_height - second_height) <= 0.01, match.groups()
+          print(f"Confirmed pinned cap: available {wide[0]} to {wider[0]}, requested {wide_requested} to {wider_requested}, both pinned to 100. Rendered row height {first_height:.3f} to {second_height:.3f}.")
+          PY
