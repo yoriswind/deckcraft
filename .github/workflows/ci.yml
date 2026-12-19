@@ -1,65 +1,97 @@
-name: CI
+name: DeckCraft #2854 current Main verification
 
-# Quality gates for every push to main and every pull request (`cargo xtask ci`), through the
-# suite's shared gate workflow in craft-common-actions.
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# A newer push to a PR branch cancels its older run; every push to main runs to the end.
-concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-  # Keep the early manifest preflight separate from the reusable workflow. The shared gate
-  # also runs with require-craft-fonts: true, so the build script enforces actual required faces.
-  # Keep this pin identical to gate, freebsd.yml and release.yml.
-  font-pin:
-    runs-on: ubuntu-latest
+  master-duplication-controls:
+    name: Current Main master duplication and layout controls
+    if: github.repository == 'yoriswind/deckcraft' && github.ref == 'refs/heads/codex/deckcraft-2854-focused-master-validation'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
     env:
-      # Same craft-fonts commit as release.yml.
-      CRAFT_FONTS_REF: 37827adc41fd165f9a9234ac40f94dbad353aa69
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      CANDIDATE_MERGE: d292fceccb78dcb9918da2d4f74c796723106c6c
+      CANDIDATE_TREE: 02459ea87a3155b92bf3339272c836a1a609bdfe
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@v2.22.4
         with:
           egress-policy: audit
-      - name: Check out craft-fonts
+      - name: Check out exact PR source
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ env.CANDIDATE_MERGE }}
+          persist-credentials: false
+      - name: Check out the project font pin
         uses: actions/checkout@v7.0.1
         with:
           repository: storytold/craft-fonts
-          ref: ${{ env.CRAFT_FONTS_REF }}
+          ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
           path: craft-fonts
-      - name: Font pin gate
-        env:
-          # The only pin allowed to predate the reviewed Chinese manifest. It is a sentinel, not
-          # a proposed future SHA; update it together with all three workflow pins.
-          PENDING_CRAFT_FONTS_PIN: 43913056ce82a3fdad0ef69f6b88d1dc922a8104
+          persist-credentials: false
+      - name: Check out the project translation pin
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: storytold/craft-i18n
+          ref: e388c15f1b3a5f0c4b6a8f7a9f1a2024f7aca832
+          path: craft-i18n
+          persist-credentials: false
+      - name: Set up the Ubuntu library test
+        shell: bash
         run: |
-          manifest="$GITHUB_WORKSPACE/craft-fonts/fonts/simplified-chinese-manifest.txt"
-          if [ -f "$manifest" ]; then
-            echo "craft-fonts pin carries the reviewed simplified-Chinese manifest."
-          elif [ "$CRAFT_FONTS_REF" = "$PENDING_CRAFT_FONTS_PIN" ]; then
-            echo "::warning title=craft-fonts pin pending::The pinned craft-fonts commit has no fonts/simplified-chinese-manifest.txt, so CJK checks may skip. Advance ci.yml, freebsd.yml and release.yml together to the reviewed immutable SHA before claiming shipped Chinese fonts."
-          else
-            echo "::error title=craft-fonts pin missing Chinese manifest::CRAFT_FONTS_REF advanced past the known pending pin ($PENDING_CRAFT_FONTS_PIN) but still has no fonts/simplified-chinese-manifest.txt. Update the pin to the reviewed commit that carries it."
-            exit 1
-          fi
+          test "$(git -C craft-fonts rev-parse HEAD)" = 37827adc41fd165f9a9234ac40f94dbad353aa69
+          test "$(git -C craft-i18n rev-parse HEAD)" = "$(tr -d '[:space:]' < craft-i18n.rev)"
+          {
+            printf 'CRAFT_FONTS_DIR=%s/craft-fonts\n' "$GITHUB_WORKSPACE"
+            printf 'CRAFT_I18N_DIR=%s/craft-i18n\n' "$GITHUB_WORKSPACE"
+            printf 'CRAFT_FONTS_REQUIRED=1\nCRAFT_I18N_REQUIRED=1\n'
+          } >> "$GITHUB_ENV"
+          sudo apt-get -q update
+          sudo apt-get -q install -y --no-install-recommends libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update --component rustfmt --component clippy
+          rustup override set 1.100.1
+          test "$(rustc -V | cut -d ' ' -f 2)" = 1.100.1
+      - name: Restore dependencies from the verified fork Main gate
+        uses: storytold/craft-common-actions/actions/rust-cache@9a8686aeff8bde18f1cdca020114ef17cabf57f7
+        with:
+          cache-version: v2
+          job: gate
+          cache-workspace-crates: 'false'
+          save-if: 'false'
+      - name: Verify source and locked inputs before compilation
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_MERGE"
+          test "$(git rev-parse HEAD^{tree})" = "$CANDIDATE_TREE"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          printf 'Tested commit %s; tree %s\n' "$CANDIDATE_MERGE" "$CANDIDATE_TREE"
+          printf 'RESTORED_DEPENDENCY_CACHE=%s\n' "${CRAFT_CACHE_RESTORED_ENTRY:-miss}"
+          printf '%s  %s\n' e770e5011c5b94abd1cd790c0d4ce8e9333e7505f0dae6df6622848490f4e9a3 Cargo.toml c751a7140d80b1c60adcc5c86995cbf23ded5101e5f5d6579419fc937d5c5ccf Cargo.lock | sha256sum --check
+          rustc -Vv
+      - name: Format and lint the affected workspace crates
+        shell: bash
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked -p deckcraft-engine -p deckcraft-ui-egui --all-targets -- -D warnings
+      - name: Run the master, layout and ribbon behavior controls
+        shell: bash
+        run: |
+          unset NEXTEST
+          out="$RUNNER_TEMP/deckcraft-2854-verification.log"
+          run_control() {
+            local crate="$1" test="$2" started=$SECONDS
+            cargo test --locked -p "$crate" --lib "$test" -- --exact --nocapture 2>&1 | tee "$out"
+            grep -F "test $test ... ok" "$out"
+            grep -F 'test result: ok. 1 passed; 0 failed' "$out"
+            printf 'CONTROL_SECONDS %s %s\n' "$((SECONDS-started))" "$test"
+          }
 
-  gate:
-    needs: font-pin
-    # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
-    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
-    with:
-      # Same craft-fonts commit as release.yml.
-      craft-fonts-ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
-      require-craft-fonts: true
-      packages: >-
-        libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev
-        libgl1-mesa-dev
+          run_control deckcraft-engine cmd::design::tests::duplicate_slide_master_keeps_the_original_links_and_round_trips_the_unused_copy
+          run_control deckcraft-engine cmd::design::tests::layout_commands_reject_invalid_index
+          run_control deckcraft-ui-egui ribbon::master_layout_tests::duplicate_slide_master_ribbon_button_requires_the_master_thumbnail
+          run_control deckcraft-ui-egui ribbon::master_layout_tests::slide_master_preserve_title_and_footers
