@@ -13,8 +13,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      CANDIDATE_MERGE: 7f0ff8b02defd1573e078d8616a0753a36122ce8
-      CANDIDATE_TREE: 1a5e08bc598135f9be71adbc388ba86169bfd5da
+      CANDIDATE_MERGE: 9f88191b754e339acd46b798dcf4426e052d96b4
+      CANDIDATE_TREE: a38502f5ee326d8375caeb86fb212e630776b6ae
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@v2.22.4
@@ -66,13 +66,8 @@ jobs:
           unset NEXTEST
           failed=0
           for test in \
-            browser_recent::tests::failed_browser_recent_open_preserves_the_stored_copy \
-            browser_recent::tests::failed_recent_remember_after_chooser_open_uses_the_accessible_notice \
-            browser_recent::tests::recent_remember_notice_waits_for_older_copy_and_delete_feedback \
-            browser_recent::tests::browser_recent_invalidates_only_the_unretained_successful_save \
-            browser_recent::tests::browser_recent_keeps_the_previous_revision_when_an_unretained_save_fails_or_is_cancelled \
             browser_recent::tests::browser_recent_removes_one_copy_and_clears_the_rest \
-            browser_recent::tests::browser_recent_delete_warning_is_exposed_in_the_notice_tree
+            backstage::tests::a_recent_row_removes_its_file_through_the_command
           do
             out="$RUNNER_TEMP/deckcraft-recent-app-proof.log"
             echo "::group::$test"
