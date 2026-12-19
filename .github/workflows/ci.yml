@@ -9,8 +9,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
-      CANDIDATE_MERGE: ab4c0f32124e1a943a9d10eef9e7707fc019643d
-      CANDIDATE_TREE: d7b9b17009c017993e222d78ba6ae7e5d4044af1
+      CANDIDATE_MERGE: a9cacc71612946990257e7c64813a2d105495670
+      CANDIDATE_TREE: c6ce4db7842007da38074f1b82dc63b77cdf7e5c
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@v2.22.4
@@ -67,7 +67,14 @@ jobs:
           unset NEXTEST NO_HEADLESS CHROMEDRIVER_REMOTE GECKODRIVER GECKODRIVER_REMOTE SAFARIDRIVER SAFARIDRIVER_REMOTE MSEDGEDRIVER MSEDGEDRIVER_REMOTE
           export WASM_BINDGEN_USE_BROWSER=1
           for test in \
+            recent::tests::canonical_no_ops_skip_put_but_reorders_and_repairs_still_write \
+            recent::tests::browser_recent_touch_skips_top_and_persists_a_real_reorder \
+            recent::tests::browser_recent_ignores_invalid_legacy_rows_before_limiting_valid_rows \
+            recent::tests::legacy_promotion_identity_uses_the_first_matching_id \
             recent::tests::queued_browser_recent_open_promotes_before_a_competing_remember \
+            recent::tests::refused_legacy_discard_suppresses_only_its_promoted_revision \
+            recent::tests::legacy_open_promotes_normally_when_no_matching_invalidation_exists \
+            recent::tests::omitted_save_discards_its_revision_without_deleting_a_newer_copy \
             recent::tests::browser_recent_reload_reads_distinct_updated_bytes_and_deletes_them
           do
             log="$RUNNER_TEMP/${test##*:}.log"

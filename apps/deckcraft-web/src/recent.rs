@@ -14,6 +14,8 @@ const STORE: &str = "presentations";
 const LIST: &str = "recent";
 const MAX_NAME_BYTES: usize = 1024;
 const MAX_PENDING_ACTIONS: usize = 32;
+// At most RECENT_MAX committed rows, the bounded queue, and its single active action can be returned.
+const MAX_HIDDEN_REVISIONS: usize = RECENT_MAX + MAX_PENDING_ACTIONS + 1;
 
 struct Snapshot {
     entry: BrowserRecent,
@@ -83,6 +85,13 @@ impl Action {
         matches!(self, Self::Remove(_) | Self::Clear)
     }
 
+    fn pending_snapshot(&self) -> Option<&BrowserRecent> {
+        match self {
+            Self::Remember(snapshot) | Self::Save(snapshot, _) => Some(&snapshot.entry),
+            _ => None,
+        }
+    }
+
     fn apply(self, rows: &mut Vec<Snapshot>) -> Option<BrowserRecentOpen> {
         match self {
             Self::List => {}
@@ -135,9 +144,47 @@ fn trim(rows: &mut Vec<Snapshot>) {
     rows.truncate(keep);
 }
 
+fn read_rows(list: &Array) -> Vec<Snapshot> {
+    list.iter().filter_map(Snapshot::read).take(RECENT_MAX).collect()
+}
+
+fn is_canonical_list(list: &Array, rows: &[Snapshot]) -> bool {
+    if list.length() as usize != rows.len() {
+        return false;
+    }
+    list.iter().zip(rows).all(|(value, snapshot)| {
+        let Ok(row) = value.dyn_into::<Array>() else { return false };
+        let expected_len = if snapshot.entry.revision.is_some() { 4 } else { 3 };
+        row.length() == expected_len
+    })
+}
+
+fn is_unchanged(action: &Action, rows: &[Snapshot]) -> bool {
+    match action {
+        Action::Touch(id) => rows.first().is_some_and(|row| row.entry.id.as_str() == id) || !rows.iter().any(|row| row.entry.id.as_str() == id),
+        Action::Open { id, promote: true } => match rows.iter().position(|row| row.entry.id.as_str() == id) {
+            None => true,
+            Some(0) => rows[0].entry.revision.is_some(),
+            Some(_) => false,
+        },
+        Action::Remove(id) => !rows.iter().any(|row| row.entry.id.as_str() == id),
+        Action::Discard { entry, .. } => entry.revision.is_none() || !rows.iter().any(|row| &row.entry == entry),
+        _ => false,
+    }
+}
+
+fn should_write(action: &Action, list: &Array, rows: &[Snapshot], source_is_array: bool) -> bool {
+    !(is_unchanged(action, rows) && source_is_array && is_canonical_list(list, rows))
+}
+
+fn promoted_legacy_source(rows: &[Snapshot], id: &str) -> Option<BrowserRecent> {
+    rows.iter().find(|row| row.entry.id.as_str() == id).filter(|row| row.entry.revision.is_none()).map(|row| row.entry.clone())
+}
+
 struct Outcome {
     entries: Vec<BrowserRecent>,
     open: Option<BrowserRecentOpen>,
+    promoted_legacy_source: Option<BrowserRecent>,
 }
 
 async fn database(factory: &IdbFactory, name: &str) -> Result<IdbDatabase, JsValue> {
@@ -207,15 +254,23 @@ fn read_list(
     action: Action,
     writes: bool,
 ) -> Result<Outcome, JsValue> {
-    let list = request.result()?.dyn_into::<Array>().unwrap_or_default();
-    let mut rows: Vec<_> = list.iter().take(RECENT_MAX).filter_map(Snapshot::read).collect();
+    let (list, source_is_array) = match request.result()?.dyn_into::<Array>() {
+        Ok(list) => (list, true),
+        Err(_) => (Array::new(), false),
+    };
+    let mut rows = read_rows(&list);
     trim(&mut rows);
+    let legacy_source = match &action {
+        Action::Open { id, promote: true } => promoted_legacy_source(&rows, id),
+        _ => None,
+    };
+    let write_required = writes && should_write(&action, &list, &rows, source_is_array);
     let open = action.apply(&mut rows);
-    if writes {
+    if write_required {
         let stored: Array = rows.iter().map(Snapshot::encode).collect();
         store.put_with_key(&stored, key)?;
     }
-    Ok(Outcome { entries: rows.into_iter().map(|row| row.entry).collect(), open })
+    Ok(Outcome { entries: rows.into_iter().map(|row| row.entry).collect(), open, promoted_legacy_source: legacy_source })
 }
 
 #[derive(Default)]
@@ -224,12 +279,20 @@ struct State {
     deferred_save_discards: VecDeque<BrowserRecent>,
     entries: Vec<BrowserRecent>,
     hidden: VecDeque<BrowserRecent>,
+    in_flight_write: Option<BrowserRecent>,
+    remember_warning: bool,
     save_warning: Option<BrowserRecentSaveWarning>,
     delete_warning: bool,
     open: Option<BrowserRecentOpen>,
     active: bool,
     open_pending: bool,
     pending_bytes: usize,
+}
+
+impl State {
+    fn remaining_byte_budget(&self) -> usize {
+        MAX_BROWSER_RECENT_BYTES.saturating_sub(self.pending_bytes)
+    }
 }
 
 #[derive(Clone)]
@@ -247,7 +310,7 @@ impl Recents {
     }
 
     fn can_enqueue(state: &State, bytes: usize) -> bool {
-        state.queue.len() < MAX_PENDING_ACTIONS && bytes <= MAX_BROWSER_RECENT_BYTES.saturating_sub(state.pending_bytes)
+        state.queue.len() < MAX_PENDING_ACTIONS && bytes <= state.remaining_byte_budget()
     }
 
     fn enqueue(&self, action: Action) -> bool {
@@ -286,7 +349,12 @@ impl Recents {
         while let Some(action) = self.pop() {
             let is_open = matches!(action, Action::Open { .. });
             let is_delete = action.removes_requested_copies();
+            let is_remember = matches!(action, Action::Remember(_));
             let bytes = action.bytes();
+            {
+                let mut state = self.state.borrow_mut();
+                state.in_flight_write = action.pending_snapshot().cloned();
+            }
             let outcome = self.run_action(action).await;
             let mut state = self.state.borrow_mut();
             state.pending_bytes -= bytes;
@@ -294,6 +362,12 @@ impl Recents {
                 Ok(outcome) => {
                     state.entries = outcome.entries;
                     if is_open {
+                        let hidden_legacy = outcome.promoted_legacy_source.as_ref().is_some_and(|source| state.hidden.contains(source));
+                        if hidden_legacy && let Some(BrowserRecentOpen::Found { entry, .. }) = outcome.open.as_ref() {
+                            if !state.hidden.contains(entry) {
+                                state.hidden.push_front(entry.clone());
+                            }
+                        }
                         state.open = outcome.open.map(|open| match open {
                             BrowserRecentOpen::Found { ref entry, .. } if state.hidden.contains(entry) => BrowserRecentOpen::Unavailable,
                             other => other,
@@ -303,13 +377,24 @@ impl Recents {
                 Err(error) => {
                     log::warn!("Browser Recent storage is unavailable: {error:?}");
                     state.delete_warning |= is_delete;
+                    state.remember_warning |= is_remember;
                     if is_open {
                         state.open = Some(BrowserRecentOpen::Unavailable);
                     }
                 }
             }
+            state.in_flight_write = None;
+            Self::prune_hidden(&mut state);
             self.egui.request_repaint();
         }
+    }
+
+    fn prune_hidden(state: &mut State) {
+        let State { entries, queue, in_flight_write, hidden, .. } = state;
+        hidden.retain(|entry| {
+            entries.contains(entry) || queue.iter().any(|action| action.pending_snapshot() == Some(entry)) || in_flight_write.as_ref() == Some(entry)
+        });
+        debug_assert!(hidden.len() <= MAX_HIDDEN_REVISIONS);
     }
 
     async fn run_action(&self, action: Action) -> Result<Outcome, JsValue> {
@@ -364,11 +449,11 @@ impl Recents {
         let mut state = self.state.borrow_mut();
         state.hidden.retain(|hidden| hidden != entry);
         state.hidden.push_front(entry.clone());
-        state.hidden.truncate(RECENT_MAX + MAX_PENDING_ACTIONS);
         // The app may finish a save before consuming an already completed open.
         if matches!(&state.open, Some(BrowserRecentOpen::Found { entry: opened, .. }) if opened == entry) {
             state.open = Some(BrowserRecentOpen::Unavailable);
         }
+        Self::prune_hidden(&mut state);
         self.egui.request_repaint();
     }
 
@@ -408,13 +493,26 @@ impl BrowserRecents for Recents {
         state.entries.iter().filter(|entry| !state.hidden.contains(entry)).cloned().collect()
     }
 
+    fn save_budget(&self) -> usize {
+        self.state.borrow().remaining_byte_budget()
+    }
+
     fn remember(&self, name: &str, bytes: &[u8]) -> Option<BrowserRecent> {
         if !Self::can_enqueue(&self.state.borrow(), bytes.len()) {
+            self.state.borrow_mut().remember_warning = true;
             return None;
         }
-        let snapshot = snapshot(None, name, bytes)?;
+        let Some(snapshot) = snapshot(None, name, bytes) else {
+            self.state.borrow_mut().remember_warning = true;
+            return None;
+        };
         let entry = snapshot.entry.clone();
-        self.enqueue(Action::Remember(snapshot)).then_some(entry)
+        if self.enqueue(Action::Remember(snapshot)) {
+            Some(entry)
+        } else {
+            self.state.borrow_mut().remember_warning = true;
+            None
+        }
     }
 
     fn record_save(&self, previous: Option<&BrowserRecent>, name: &str, bytes: Option<&[u8]>) -> Option<BrowserRecent> {
@@ -438,6 +536,10 @@ impl BrowserRecents for Recents {
         self.state.borrow_mut().save_warning.take()
     }
 
+    fn take_remember_warning(&self) -> bool {
+        std::mem::take(&mut self.state.borrow_mut().remember_warning)
+    }
+
     fn take_delete_warning(&self) -> bool {
         std::mem::take(&mut self.state.borrow_mut().delete_warning)
     }
@@ -448,6 +550,13 @@ impl BrowserRecents for Recents {
         }
         if self.enqueue(Action::Open { id: id.into(), promote: true }) {
             self.state.borrow_mut().open_pending = true;
+        } else {
+            let mut state = self.state.borrow_mut();
+            if state.open.is_none() {
+                state.open = Some(BrowserRecentOpen::Unavailable);
+                state.open_pending = true;
+            }
+            self.egui.request_repaint();
         }
     }
 
@@ -491,12 +600,114 @@ mod tests {
     use wasm_bindgen::JsCast;
 
     use super::{
-        Action, BrowserRecent, BrowserRecentOpen, BrowserRecentSaveWarning, BrowserRecents, DATABASE, JsFuture, MAX_PENDING_ACTIONS, Promise,
-        RECENT_MAX, Recents, Snapshot, State, Uint8Array, perform, random_id, transact,
+        Action, Array, BrowserRecent, BrowserRecentOpen, BrowserRecentSaveWarning, BrowserRecents, DATABASE, JsFuture, MAX_BROWSER_RECENT_BYTES,
+        MAX_HIDDEN_REVISIONS, MAX_PENDING_ACTIONS, Promise, RECENT_MAX, Recents, Snapshot, State, Uint8Array, is_canonical_list, perform,
+        promoted_legacy_source, random_id, read_rows, should_write, transact,
     };
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn browser_recent_ignores_invalid_legacy_rows_before_limiting_valid_rows() {
+        let list = Array::new();
+        for _ in 0..RECENT_MAX {
+            list.push(&Array::new());
+        }
+        for index in 0..RECENT_MAX {
+            let row = Array::new();
+            row.push(&format!("{index:032x}").into());
+            row.push(&"Talk.deckcraft".into());
+            row.push(&Uint8Array::from(&b"x"[..]));
+            row.push(&format!("revision-{index}").into());
+            list.push(&row);
+        }
+
+        let rows = read_rows(&list);
+        assert_eq!(rows.len(), RECENT_MAX);
+        assert_eq!(rows.first().unwrap().entry.id, format!("{:032x}", 0));
+        assert_eq!(rows.last().unwrap().entry.id, format!("{:032x}", RECENT_MAX - 1));
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn legacy_promotion_identity_uses_the_first_matching_id() {
+        let id = format!("{:032x}", 7);
+        let current = BrowserRecent { id: id.clone(), name: "Current.deckcraft".into(), revision: Some("current".into()) };
+        let legacy = BrowserRecent { id: id.clone(), name: "Legacy.deckcraft".into(), revision: None };
+        let snapshots = [
+            Snapshot { entry: current, bytes: Uint8Array::from(&b"current"[..]) },
+            Snapshot { entry: legacy.clone(), bytes: Uint8Array::from(&b"legacy"[..]) },
+        ];
+
+        assert!(promoted_legacy_source(&snapshots, &id).is_none());
+        assert_eq!(promoted_legacy_source(&snapshots[1..], &id), Some(legacy));
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    fn canonical_no_ops_skip_put_but_reorders_and_repairs_still_write() {
+        let first = Snapshot {
+            entry: BrowserRecent { id: format!("{:032x}", 1), name: "First.deckcraft".into(), revision: Some("one".into()) },
+            bytes: Uint8Array::from(&b"first"[..]),
+        };
+        let second = Snapshot {
+            entry: BrowserRecent { id: format!("{:032x}", 2), name: "Second.deckcraft".into(), revision: Some("two".into()) },
+            bytes: Uint8Array::from(&b"second"[..]),
+        };
+        let canonical = Array::new();
+        canonical.push(&first.encode());
+        canonical.push(&second.encode());
+        let rows = read_rows(&canonical);
+        assert!(is_canonical_list(&canonical, &rows));
+        assert!(!should_write(&Action::Touch(first.entry.id.clone()), &canonical, &rows, true));
+        assert!(!should_write(&Action::Touch("missing".into()), &canonical, &rows, true));
+        assert!(!should_write(&Action::Open { id: first.entry.id.clone(), promote: true }, &canonical, &rows, true));
+        assert!(!should_write(&Action::Open { id: "missing".into(), promote: true }, &canonical, &rows, true));
+        assert!(!should_write(&Action::Remove("missing".into()), &canonical, &rows, true));
+        let stale = BrowserRecent { revision: Some("stale".into()), ..first.entry.clone() };
+        assert!(should_write(&Action::Discard { entry: first.entry.clone(), report_save: false }, &canonical, &rows, true));
+        assert!(!should_write(&Action::Discard { entry: stale, report_save: false }, &canonical, &rows, true));
+        assert!(should_write(&Action::Touch(second.entry.id.clone()), &canonical, &rows, true));
+        let absent = Array::new();
+        assert!(should_write(&Action::Touch("missing".into()), &absent, &[], false), "absent values retain their prior canonicalization");
+
+        let malformed = Array::new();
+        let malformed_row = first.encode();
+        malformed_row.push(&"ignored extra field".into());
+        malformed.push(&malformed_row);
+        let malformed_rows = read_rows(&malformed);
+        assert!(!is_canonical_list(&malformed, &malformed_rows));
+        assert!(should_write(&Action::Touch(first.entry.id.clone()), &malformed, &malformed_rows, true));
+
+        let oversized = Array::new();
+        for index in 0..=RECENT_MAX {
+            let row = Snapshot {
+                entry: BrowserRecent { id: format!("{index:032x}"), name: "Talk.deckcraft".into(), revision: Some(format!("revision-{index}")) },
+                bytes: Uint8Array::from(&b"x"[..]),
+            };
+            oversized.push(&row.encode());
+        }
+        let bounded = read_rows(&oversized);
+        assert_eq!(bounded.len(), RECENT_MAX);
+        assert!(!is_canonical_list(&oversized, &bounded));
+        assert!(should_write(&Action::Touch(bounded[0].entry.id.clone()), &oversized, &bounded, true));
+
+        let legacy = Snapshot {
+            entry: BrowserRecent { id: format!("{:032x}", 3), name: "Legacy.deckcraft".into(), revision: None },
+            bytes: Uint8Array::from(&b"legacy"[..]),
+        };
+        let legacy_list = Array::new();
+        legacy_list.push(&legacy.encode());
+        let legacy_rows = read_rows(&legacy_list);
+        assert_eq!(legacy_rows.len(), 1);
+        assert_eq!(legacy_rows[0].entry.revision, None);
+        assert!(is_canonical_list(&legacy_list, &legacy_rows));
+        assert!(should_write(&Action::Open { id: legacy.entry.id.clone(), promote: true }, &legacy_list, &legacy_rows, true));
+    }
 
     fn remember(id: &str, bytes: &[u8]) -> Action {
         let entry = BrowserRecent { id: id.into(), name: "Talk.deckcraft".into(), revision: Some(random_id().unwrap()) };
+        Action::Remember(Snapshot { entry, bytes: Uint8Array::from(bytes) })
+    }
+
+    fn remember_legacy(id: &str, name: &str, bytes: &[u8]) -> Action {
+        let entry = BrowserRecent { id: id.into(), name: name.into(), revision: None };
         Action::Remember(Snapshot { entry, bytes: Uint8Array::from(bytes) })
     }
 
@@ -626,6 +837,87 @@ mod tests {
     }
 
     #[wasm_bindgen_test::wasm_bindgen_test]
+    fn browser_recent_remember_refusal_warns_once_without_queueing() {
+        let worker = test_worker();
+        fill_action_queue(&worker);
+        let queued = worker.state.borrow().queue.len();
+        let pending_bytes = worker.state.borrow().pending_bytes;
+        let budget = worker.save_budget();
+
+        assert!(worker.remember("Over-budget.deckcraft", b"bytes").is_none());
+
+        assert_eq!(worker.state.borrow().queue.len(), queued);
+        assert_eq!(worker.state.borrow().pending_bytes, pending_bytes);
+        assert_eq!(worker.save_budget(), budget);
+        assert!(worker.take_remember_warning());
+        assert!(!worker.take_remember_warning());
+        assert!(worker.take_save_warning().is_none());
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn browser_recent_remember_write_failure_warns_once() {
+        let worker = test_worker();
+        let db = open_at_newer_version(&worker.database).await;
+        assert!(worker.remember("Unavailable.deckcraft", b"bytes").is_some());
+        assert_eq!(worker.save_budget(), MAX_BROWSER_RECENT_BYTES - b"bytes".len());
+
+        worker.clone().drain().await;
+
+        assert_eq!(worker.save_budget(), MAX_BROWSER_RECENT_BYTES);
+        assert!(worker.take_remember_warning());
+        assert!(!worker.take_remember_warning());
+        assert!(worker.take_save_warning().is_none(), "Remember failures do not use save feedback");
+        db.close();
+        delete_test_database(&worker.database);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn browser_recent_successful_remember_does_not_warn() {
+        let worker = test_worker();
+        let entry = worker.remember("Saved.deckcraft", b"bytes").unwrap();
+        assert_eq!(worker.save_budget(), MAX_BROWSER_RECENT_BYTES - b"bytes".len());
+
+        // Model drain after pop and before its transaction settles. The charge stays live in flight.
+        let in_flight = worker.pop().unwrap();
+        worker.state.borrow_mut().in_flight_write = in_flight.pending_snapshot().cloned();
+        assert!(worker.state.borrow().queue.is_empty());
+        assert_eq!(worker.save_budget(), MAX_BROWSER_RECENT_BYTES - b"bytes".len());
+        {
+            let mut state = worker.state.borrow_mut();
+            state.in_flight_write = None;
+            state.queue.push_back(in_flight);
+        }
+
+        worker.clone().drain().await;
+
+        assert!(worker.entries().contains(&entry));
+        assert_eq!(worker.save_budget(), MAX_BROWSER_RECENT_BYTES);
+        assert!(!worker.take_remember_warning());
+        delete_test_database(&worker.database);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn browser_recent_touch_skips_top_and_persists_a_real_reorder() {
+        let worker = test_worker();
+        let first = worker.remember("First.deckcraft", b"first").unwrap();
+        let second = worker.remember("Second.deckcraft", b"second").unwrap();
+        worker.clone().drain().await;
+        assert_eq!(worker.entries()[0].id, second.id);
+
+        worker.state.borrow_mut().active = true;
+        worker.touch(&second.id);
+        worker.clone().drain().await;
+        assert_eq!(worker.entries()[0].id, second.id);
+
+        worker.state.borrow_mut().active = true;
+        worker.touch(&first.id);
+        worker.clone().drain().await;
+        let persisted = perform(&worker.database, Action::List).await.unwrap();
+        assert_eq!(persisted.entries.iter().map(|entry| entry.id.as_str()).collect::<Vec<_>>(), [first.id.as_str(), second.id.as_str()]);
+        delete_test_database(&worker.database);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
     async fn omitted_save_discards_its_revision_without_deleting_a_newer_copy() {
         let worker = test_worker();
         let original = worker.remember("Talk.deckcraft", b"original").unwrap();
@@ -671,6 +963,7 @@ mod tests {
 
         assert!(matches!(worker.take_save_warning(), Some(BrowserRecentSaveWarning::CopyUnavailable)));
         assert!(!worker.take_delete_warning());
+        assert!(!worker.state.borrow().hidden.contains(&stale), "a committed discard releases its obsolete suppression entry");
         let gone = perform(&worker.database, Action::Open { id: stale.id, promote: false }).await.unwrap();
         assert!(matches!(gone.open, Some(BrowserRecentOpen::Unavailable)));
         assert_eq!(gone.entries.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), [replaced.id.as_str(), other.id.as_str()]);
@@ -688,16 +981,146 @@ mod tests {
         worker.clone().drain().await;
         let db = open_at_newer_version(&worker.database).await;
 
-        fill_action_queue(&worker);
-        assert!(worker.record_save(Some(&stale), &stale.name, None).is_none());
-        assert!(!worker.entries().contains(&stale));
-        worker.clone().drain().await;
+        for index in 0..3 {
+            worker.state.borrow_mut().active = true;
+            let optimistic = worker.remember(&format!("Failed-{index}.deckcraft"), b"optimistic").unwrap();
+            fill_action_queue(&worker);
+            assert!(worker.record_save(Some(&stale), &stale.name, None).is_none());
+            assert!(worker.record_save(Some(&optimistic), &optimistic.name, None).is_none());
+            assert!(!worker.entries().contains(&stale));
+            worker.clone().drain().await;
 
-        assert!(matches!(worker.take_save_warning(), Some(BrowserRecentSaveWarning::OlderCopyMayRemain)));
-        assert!(!worker.take_delete_warning());
+            let state = worker.state.borrow();
+            assert!(state.entries.contains(&stale), "a failed discard keeps the last committed row authoritative");
+            assert!(state.hidden.contains(&stale), "the known stored revision stays suppressed");
+            assert!(!state.hidden.contains(&optimistic), "a failed optimistic write is reclaimed after its final failure");
+            drop(state);
+            assert!(matches!(worker.take_save_warning(), Some(BrowserRecentSaveWarning::OlderCopyMayRemain)));
+            assert!(!worker.take_delete_warning());
+        }
+
         let read = transact(&db, Action::Open { id: stale.id, promote: false }).await.unwrap();
         assert!(matches!(read.open, Some(BrowserRecentOpen::Found { bytes, .. }) if bytes == b"stale"));
         db.close();
+        delete_test_database(&worker.database);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn hidden_revisions_cover_rows_queued_writes_and_one_in_flight_write() {
+        let worker = test_worker();
+        let mut stored = Vec::new();
+        for index in 0..RECENT_MAX {
+            let id = format!("{index:032x}");
+            stored = perform(&worker.database, remember(&id, b"stored")).await.unwrap().entries;
+        }
+        worker.state.borrow_mut().entries = stored.clone();
+
+        let mut optimistic = Vec::new();
+        for index in 0..MAX_PENDING_ACTIONS {
+            optimistic.push(worker.remember(&format!("queued-{index}"), b"queued").unwrap());
+        }
+        let in_flight = worker.pop().unwrap().pending_snapshot().unwrap().clone();
+        worker.state.borrow_mut().in_flight_write = Some(in_flight.clone());
+        optimistic.push(in_flight);
+        optimistic.push(worker.remember("queued-after-pop", b"queued").unwrap());
+        assert_eq!(worker.state.borrow().queue.len(), MAX_PENDING_ACTIONS);
+
+        for entry in stored.iter().chain(&optimistic) {
+            assert!(worker.record_save(Some(entry), &entry.name, None).is_none());
+        }
+
+        assert_eq!(stored.len() + optimistic.len(), MAX_HIDDEN_REVISIONS);
+        assert_eq!(worker.state.borrow().deferred_save_discards.len(), RECENT_MAX);
+        assert!(worker.entries().is_empty(), "a stored row remains hidden while its discard is deferred or refused");
+        assert!(matches!(worker.take_save_warning(), Some(BrowserRecentSaveWarning::OlderCopyMayRemain)));
+        delete_test_database(&worker.database);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn refused_legacy_discard_suppresses_only_its_promoted_revision() {
+        let worker = test_worker();
+        let id = random_id().unwrap();
+        perform(&worker.database, remember_legacy(&id, "Legacy.deckcraft", b"legacy bytes")).await.unwrap();
+        let listed = perform(&worker.database, Action::List).await.unwrap();
+        let legacy = listed.entries[0].clone();
+        worker.state.borrow_mut().entries = listed.entries;
+
+        for _ in 0..MAX_PENDING_ACTIONS - 1 {
+            assert!(worker.enqueue(Action::List));
+        }
+        worker.open(&id);
+        assert_eq!(worker.state.borrow().queue.len(), MAX_PENDING_ACTIONS);
+        worker.discard(legacy.clone());
+        assert!(worker.state.borrow().hidden.contains(&legacy));
+        worker.clone().drain().await;
+
+        assert!(matches!(worker.take_open(), Some(BrowserRecentOpen::Unavailable)));
+        let promoted = worker.state.borrow().entries[0].clone();
+        assert_eq!(promoted.id, id);
+        assert!(promoted.revision.is_some());
+        assert!(worker.state.borrow().hidden.contains(&promoted));
+        assert!(!worker.entries().contains(&promoted));
+
+        worker.state.borrow_mut().active = true;
+        let newer = worker.record_save(Some(&promoted), &promoted.name, Some(b"newer bytes")).unwrap();
+        worker.clone().drain().await;
+        assert!(worker.entries().contains(&newer), "a real newer revision with the same id remains visible");
+        assert!(!worker.state.borrow().hidden.contains(&promoted));
+        delete_test_database(&worker.database);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn legacy_open_promotes_normally_when_no_matching_invalidation_exists() {
+        let worker = test_worker();
+        let id = random_id().unwrap();
+        perform(&worker.database, remember_legacy(&id, "Legacy.deckcraft", b"legacy bytes")).await.unwrap();
+
+        worker.open(&id);
+        worker.clone().drain().await;
+
+        assert!(
+            matches!(worker.take_open(), Some(BrowserRecentOpen::Found { entry, bytes }) if entry.id == id && entry.revision.is_some() && bytes == b"legacy bytes")
+        );
+        assert!(worker.entries().iter().any(|entry| entry.id == id && entry.revision.is_some()));
+        delete_test_database(&worker.database);
+    }
+
+    #[wasm_bindgen_test::wasm_bindgen_test]
+    async fn full_queue_open_refusal_is_consumable_and_accepted_open_is_not_clobbered() {
+        let worker = test_worker();
+        let saved = worker.remember("Saved.deckcraft", b"saved bytes").unwrap();
+        worker.clone().drain().await;
+        let entries_before = worker.entries();
+        fill_action_queue(&worker);
+        let queued_before = worker.state.borrow().queue.len();
+        let pending_bytes_before = worker.state.borrow().pending_bytes;
+
+        worker.open(&saved.id);
+
+        assert_eq!(worker.state.borrow().queue.len(), queued_before);
+        assert_eq!(worker.state.borrow().pending_bytes, pending_bytes_before);
+        assert!(worker.state.borrow().open_pending, "the refusal occupies the one-shot result slot");
+        assert!(worker.entries() == entries_before);
+        let unchanged = perform(&worker.database, Action::Open { id: saved.id.clone(), promote: false }).await.unwrap();
+        assert!(matches!(unchanged.open, Some(BrowserRecentOpen::Found { entry, bytes }) if entry == saved && bytes == b"saved bytes"));
+
+        worker.clone().drain().await;
+        worker.open(&saved.id);
+        assert_eq!(worker.state.borrow().queue.len(), 0, "an unconsumed refusal holds the result slot after the queue drains");
+        assert!(matches!(worker.take_open(), Some(BrowserRecentOpen::Unavailable)));
+        assert!(!worker.state.borrow().open_pending);
+        assert!(worker.take_open().is_none(), "a refused click yields one consumable result");
+
+        worker.state.borrow_mut().active = true;
+        worker.open(&saved.id);
+        let accepted_queue_len = worker.state.borrow().queue.len();
+        worker.open(&saved.id);
+        assert_eq!(worker.state.borrow().queue.len(), accepted_queue_len, "a second click does not enqueue another Open");
+        worker.clone().drain().await;
+        worker.open(&saved.id);
+        assert_eq!(worker.state.borrow().queue.len(), 0, "a completed but unconsumed Open remains the current result");
+        assert!(matches!(worker.take_open(), Some(BrowserRecentOpen::Found { entry, bytes }) if entry.id == saved.id && bytes == b"saved bytes"));
+        assert!(worker.take_open().is_none());
         delete_test_database(&worker.database);
     }
 
