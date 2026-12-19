@@ -132,6 +132,7 @@ mod tests {
     #[derive(Default)]
     struct Storage {
         rows: Vec<(BrowserRecent, Vec<u8>)>,
+        remove_requests: Vec<String>,
         reject_writes: bool,
         limit: Option<usize>,
         warning: Option<BrowserRecentSaveWarning>,
@@ -222,7 +223,9 @@ mod tests {
         }
 
         fn remove(&self, id: &str) {
-            self.0.borrow_mut().rows.retain(|(entry, _)| entry.id != id);
+            let mut storage = self.0.borrow_mut();
+            storage.remove_requests.push(id.to_owned());
+            storage.rows.retain(|(entry, _)| entry.id != id);
         }
 
         fn clear(&self) {
@@ -569,16 +572,38 @@ mod tests {
 
     #[test]
     fn browser_recent_removes_one_copy_and_clears_the_rest() {
+        use craft::ui::runtime::{access::sub_node_id, pointer};
+
         let recents = MemoryRecents::default();
         let (mut h, _) = setup(&recents);
-        recents.remember("Keep.deckcraft", b"keep");
-        recents.remember("Remove.deckcraft", b"remove");
+        let keep = recents.remember("Keep.deckcraft", b"keep").unwrap();
+        let remove = recents.remember("Remove.deckcraft", b"remove").unwrap();
         h.state_mut().run("app.backstage", json!({"page": "open"})).unwrap();
         h.run_steps(3);
-        h.get_by_role_and_label(Role::Button, "Remove Remove.deckcraft from Recent").click();
-        h.run_steps(3);
-        assert_eq!(recents.entries()[0].name, "Keep.deckcraft");
-        assert_eq!(recents.entries().len(), 1);
+        let button = h.get_by_role_and_label(Role::Button, "Remove Remove.deckcraft from Recent");
+        let button_node = button.accesskit_node().locate().0;
+        let button_rect = button.rect();
+        let viewport = h.ctx.content_rect();
+        let hit_shapes = pointer::shapes_at(&h.ctx, button_rect.center());
+        let hit_nodes: Vec<_> = hit_shapes.iter().map(|&(owner, part)| part.map_or(owner, |part| sub_node_id(owner, part)).value()).collect();
+        button.click();
+        h.step();
+        let pressed_parts: Vec<_> = hit_shapes.iter().map(|&(owner, _)| (owner, pointer::pressed_part(&h.ctx, owner))).collect();
+        h.run_steps(2);
+        {
+            let storage = recents.0.borrow();
+            let row_ids: Vec<_> = storage.rows.iter().map(|(entry, _)| entry.id.as_str()).collect();
+            assert_eq!(
+                storage.remove_requests.as_slice(),
+                std::slice::from_ref(&remove.id),
+                "button {button_node:?} at {button_rect:?} in viewport {viewport:?}; hit nodes {hit_nodes:?}; \
+                 hit shapes {hit_shapes:?}; pressed parts {pressed_parts:?}; retained IDs {row_ids:?}"
+            );
+            assert_eq!(storage.rows.len(), 1);
+            let (entry, bytes) = &storage.rows[0];
+            assert!(entry == &keep, "Remove keeps the exact other entry");
+            assert_eq!(bytes, b"keep");
+        }
         h.get_by_role_and_label(Role::Button, "Clear Browser Recent").click();
         h.run_steps(3);
         assert!(recents.0.borrow().rows.is_empty());
