@@ -491,6 +491,22 @@ fn media_controls_hide_when_pointer_is_idle() {
     assert!(harness.state().media.is_playing(id), "the click reached the clip");
     let at = harness.state().media.status(id).map_or(0.0, |s| s.position);
     assert!(at < 5.0, "the click did not seek along the timeline, position {at}");
+
+    // A clip that is already playing also hides its controls after the pointer rests.
+    let (mut harness, id, _) = show_with_two_live_clips();
+    let (doc, view) = {
+        let state = harness.state();
+        (state.session.active().unwrap().doc.clone(), state.show.as_ref().unwrap().view)
+    };
+    let env = craft::ui::runtime::env::Env::of_root(&harness.ctx);
+    let height = media_bar_height(&harness.ctx, &env);
+    let bar = slide_media_bars(view, &doc, 0, height, &[]).into_iter().find(|(clip_id, _, _, _)| *clip_id == id).expect("active media bar").3;
+    harness.hover_at(bar.center());
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Media controls").is_some(), "a moving pointer reveals active clip controls");
+    harness.run_steps(12);
+    assert!(harness.state().media.is_playing(id), "the clip remains active while the pointer rests");
+    assert!(harness.query_by_label("Media controls").is_none(), "playing media controls hide after pointer idle");
 }
 
 fn show_with_two_live_clips() -> (egui_kittest::Harness<'static, SlideApp>, ShapeId, ShapeId) {
@@ -534,7 +550,11 @@ fn focused_volume_controls_are_keyboard_reachable_without_a_pointer() {
     use egui_kittest::kittest::Queryable;
 
     let (mut harness, id, second_id) = show_with_two_live_clips();
-    let volume = harness.query_by_label("Volume").expect("active clip exposes its volume slider without a pointer");
+    assert!(harness.query_by_label("Media controls").is_none(), "active media controls stay hidden while the pointer is idle");
+    harness.key_press(egui::Key::F6);
+    harness.run_steps(1);
+    let volume = harness.query_by_label("Volume").expect("F6 enters active clip media controls without a pointer");
+    assert!(volume.is_focused(), "F6 places real keyboard focus on the volume slider");
     assert!(harness.query_by_label("Mute").is_some());
 
     volume.focus();
@@ -554,9 +574,67 @@ fn focused_volume_controls_are_keyboard_reachable_without_a_pointer() {
     assert_eq!(harness.state().show.as_ref().unwrap().state.slide, 0, "activating Next media does not advance the slideshow");
     assert_eq!(harness.state().show.as_ref().unwrap().media_controls_clip, Some(second_id), "keyboard reaches the other active clip");
     assert!(harness.state().show.as_ref().unwrap().media_controls_focused, "clip change retains keyboard focus");
+    harness.key_press(egui::Key::F6);
+    harness.run_steps(1);
+    assert_eq!(harness.state().show.as_ref().unwrap().media_controls_clip, Some(second_id), "F6 does not steal focus from an already selected clip");
     harness.key_press(egui::Key::Tab);
     harness.run_steps(1);
     assert!(!harness.state().show.as_ref().unwrap().media_controls_focused, "Tab leaves the selected media controls");
+}
+
+#[test]
+fn media_control_focus_does_not_cross_show_slides() {
+    use egui_kittest::kittest::Queryable;
+
+    let mut session = deckcraft_engine::Session::with_new();
+    session.execute("slide.new", &json!({"layout": "blank"})).unwrap();
+    session.execute("slide.go", &json!({"index": 0})).unwrap();
+    let first_id = ShapeId(4300);
+    let second_id = ShapeId(4301);
+    session
+        .edit(|doc, _| {
+            let (w, h) = (doc.slide_size.width, doc.slide_size.height);
+            let first_media = doc.add_media("first.wav", "audio/wav", silent_wav(10)).unwrap();
+            let second_media = doc.add_media("second.wav", "audio/wav", silent_wav(10)).unwrap();
+            for (slide_index, id, media) in [(0, first_id, first_media), (1, second_id, second_media)] {
+                std::sync::Arc::make_mut(&mut doc.slides[slide_index]).shapes.push(deckcraft_model::Shape {
+                    id,
+                    xfrm: Some(deckcraft_geom::Xfrm::new(w * 0.2, h * 0.2, w * 0.6, h * 0.6)),
+                    kind: deckcraft_model::ShapeKind::Media(deckcraft_model::MediaClip {
+                        media,
+                        video: true,
+                        autoplay: true,
+                        duration_ms: 10_000,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+    let mut harness = harness_with(session, Services::default(), egui_kittest::Harness::builder().with_size(vec2(1000.0, 700.0)), |_| {});
+    harness.state_mut().ui.presenter_view = false;
+    harness.run_steps(3);
+    harness.state_mut().start_show(0, false);
+    harness.run_steps(2);
+
+    harness.key_press(egui::Key::F6);
+    harness.run_steps(1);
+    assert_eq!(harness.state().show.as_ref().unwrap().media_controls_clip, Some(first_id), "F6 enters the first slide's active clip");
+    assert!(harness.get_by_label("Volume").is_focused(), "the first slide receives real Volume focus");
+
+    harness.key_press(egui::Key::N);
+    harness.run_steps(2);
+    assert_eq!(harness.state().show.as_ref().unwrap().state.slide, 1, "keyboard navigation changes the slide while media is focused");
+    assert!(!harness.state().show.as_ref().unwrap().media_controls_focused, "old-slide control focus is cleared at the slide boundary");
+    assert_eq!(harness.state().show.as_ref().unwrap().media_controls_clip, None, "the new slide does not inherit the old clip");
+    assert!(harness.query_by_label("Volume").is_none(), "inactive pointer does not expose the old slide's Volume control");
+
+    harness.key_press(egui::Key::F6);
+    harness.run_steps(1);
+    assert_eq!(harness.state().show.as_ref().unwrap().media_controls_clip, Some(second_id), "a fresh F6 entry selects the new slide's clip");
+    assert!(harness.get_by_label("Volume").is_focused(), "the new slide receives fresh real Volume focus");
 }
 
 #[test]
@@ -564,7 +642,18 @@ fn next_media_pointer_click_selects_other_active_clip() {
     use egui_kittest::kittest::Queryable;
 
     let (mut harness, _, second_id) = show_with_two_live_clips();
-    harness.get_by_label("Next media").click();
+    let (doc, view) = {
+        let state = harness.state();
+        (state.session.active().unwrap().doc.clone(), state.show.as_ref().unwrap().view)
+    };
+    let env = craft::ui::runtime::env::Env::of_root(&harness.ctx);
+    let height = media_bar_height(&harness.ctx, &env);
+    let first_bar = slide_media_bars(view, &doc, 0, height, &[]).into_iter().next().expect("active media bar").3;
+    harness.hover_at(first_bar.center());
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Media controls").is_some(), "pointer movement reveals media controls");
+    let next = harness.get_by_label("Next media").rect();
+    click_at(&mut harness, pos2(next.center().x, next.max.y - 1.0));
     harness.run_steps(1);
     assert_eq!(harness.state().show.as_ref().unwrap().state.slide, 0, "pointer activation does not advance the slideshow");
     assert_eq!(harness.state().show.as_ref().unwrap().media_controls_clip, Some(second_id), "pointer activation selects the other active clip");
@@ -607,6 +696,81 @@ fn next_media_pointer_click_selects_other_active_clip() {
     harness.event(egui::Event::PointerMoved(pos2(0.0, 0.0)));
     harness.run_steps(1);
     assert!(!harness.state().show.as_ref().unwrap().media_controls_focused, "moving the pointer away leaves the selected bar");
+}
+
+#[test]
+fn media_control_gaps_absorb_presses_but_outside_clip_clicks_still_toggle() {
+    use egui_kittest::kittest::Queryable;
+
+    let (mut harness, id, _) = show_with_two_live_clips();
+    let (doc, view) = {
+        let state = harness.state();
+        (state.session.active().unwrap().doc.clone(), state.show.as_ref().unwrap().view)
+    };
+    let env = craft::ui::runtime::env::Env::of_root(&harness.ctx);
+    let height = media_bar_height(&harness.ctx, &env);
+    let first_bar = slide_media_bars(view, &doc, 0, height, &[]).into_iter().find(|(clip_id, _, _, _)| *clip_id == id).expect("active media bar").3;
+    harness.hover_at(first_bar.center());
+    harness.run_steps(2);
+
+    let media = harness.get_by_label("Media controls").rect();
+    let mute = harness.get_by_label("Mute").rect();
+    let volume = harness.get_by_label("Volume").rect();
+    let next = harness.get_by_label("Next media").rect();
+    let gap = Rect::from_min_max(pos2(media.center().x, media.max.y), pos2(media.center().x, mute.min.y));
+    assert!(gap.height() > 0.0, "the measured media and secondary-control rows leave a background gap");
+    let point = gap.center();
+    assert!(media.union(mute).union(volume).union(next).contains(point), "the measured full overlay includes the gap");
+    assert!(harness.query_by_label("Media controls").is_some());
+
+    click_at(&mut harness, point);
+    harness.run_steps(1);
+    assert!(harness.state().media.is_playing(id), "an empty overlay gap does not pause the clip");
+    assert_eq!(harness.state().show.as_ref().unwrap().state.slide, 0, "an empty overlay gap does not advance the show");
+
+    let outside = view.to_screen(craft::behavior::kurbo::Point::new(doc.slide_size.width * 0.7, doc.slide_size.height * 0.55));
+    assert!(!media.union(mute).union(volume).union(next).contains(outside), "the outside point is beyond the displayed control bounds");
+    harness.hover_at(outside);
+    harness.run_steps(1);
+    click_at(&mut harness, outside);
+    harness.run_steps(1);
+    assert!(!harness.state().media.is_playing(id), "a press on the clip outside the control overlay still toggles playback");
+}
+
+#[test]
+fn short_clip_near_viewport_bottom_keeps_full_next_target_reachable() {
+    use egui_kittest::kittest::Queryable;
+
+    let (mut harness, id, second_id) = show_with_two_live_clips();
+    harness
+        .state_mut()
+        .session
+        .edit(|doc, _| {
+            let (width, height) = (doc.slide_size.width, doc.slide_size.height);
+            let slide = std::sync::Arc::make_mut(&mut doc.slides[0]);
+            let shape = slide.shapes.iter_mut().find(|shape| shape.id == id).expect("first clip shape");
+            shape.xfrm = Some(deckcraft_geom::Xfrm::new(width * 0.9, height * 0.92, width * 0.08, height * 0.07));
+            Ok(())
+        })
+        .unwrap();
+    harness.run_steps(1);
+
+    let (doc, view) = {
+        let state = harness.state();
+        (state.session.active().unwrap().doc.clone(), state.show.as_ref().unwrap().view)
+    };
+    let env = craft::ui::runtime::env::Env::of_root(&harness.ctx);
+    let height = media_bar_height(&harness.ctx, &env);
+    let bar = slide_media_bars(view, &doc, 0, height, &[]).into_iter().find(|(clip_id, _, _, _)| *clip_id == id).expect("short clip bar").3;
+    assert!(view.rect.contains_rect(bar), "the measured media and secondary-control footprint fits the viewport");
+    harness.hover_at(bar.center());
+    harness.run_steps(2);
+    let next = harness.get_by_label("Next media").rect();
+    assert!(view.rect.contains_rect(next), "the complete lower Next target remains inside the viewport");
+    click_at(&mut harness, pos2(next.center().x, next.max.y - 1.0));
+    harness.run_steps(1);
+    assert_eq!(harness.state().show.as_ref().unwrap().state.slide, 0, "the lower Next hit does not advance the slide");
+    assert_eq!(harness.state().show.as_ref().unwrap().media_controls_clip, Some(second_id), "the lower Next hit remains actionable");
 }
 
 #[test]
@@ -707,6 +871,57 @@ fn gif_button_is_hidden_while_pen_is_active() {
     harness.run_steps(2);
     assert!(!harness.state().session.gif_paused.contains(&id), "the drawing press must not pause the GIF");
     assert_eq!(harness.state().show.as_ref().unwrap().state.slide, 1, "the drawing press must not advance the show");
+}
+
+#[test]
+fn laser_keeps_pointer_targeted_media_controls_without_keyboard_or_idle_fallback() {
+    use egui_kittest::kittest::Queryable;
+
+    let (mut harness, id, _) = show_with_two_live_clips();
+    let (doc, view) = {
+        let state = harness.state();
+        (state.session.active().unwrap().doc.clone(), state.show.as_ref().unwrap().view)
+    };
+    let env = craft::ui::runtime::env::Env::of_root(&harness.ctx);
+    let height = media_bar_height(&harness.ctx, &env);
+    let bar =
+        slide_media_bars(view, &doc, 0, height, &[]).into_iter().find(|(clip_id, _, _, _)| *clip_id == id).expect("active video has a media bar").3;
+    let point = bar.center();
+
+    harness.state_mut().show.as_mut().unwrap().laser = true;
+    harness.hover_at(point);
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Media controls").is_some(), "laser still exposes controls under the pointer");
+    assert!(!harness.state().show.as_ref().unwrap().media_controls_focused, "laser controls do not take keyboard focus");
+
+    harness.get_by_label("Next media").focus();
+    harness.state_mut().show.as_mut().unwrap().media_controls_clip = Some(id);
+    harness.state_mut().show.as_mut().unwrap().media_controls_focused = true;
+    harness.state_mut().show.as_mut().unwrap().laser = true;
+    harness.key_press(egui::Key::Enter);
+    harness.run_steps(1);
+    assert!(!harness.state().show.as_ref().unwrap().media_controls_focus_handoff, "laser mode blocks Next keyboard focus handoff");
+    assert!(!harness.state().show.as_ref().unwrap().media_controls_focused, "laser mode clears the focused clip");
+
+    harness.event(egui::Event::PointerGone);
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Media controls").is_none(), "laser has no idle active-clip fallback");
+    assert!(!harness.state().show.as_ref().unwrap().media_controls_focused);
+    assert!(harness.state().media.is_playing(id), "hiding the bar leaves media playback alone");
+}
+
+#[test]
+fn gif_button_is_hidden_while_laser_is_active() {
+    use egui_kittest::kittest::Queryable;
+
+    let (mut harness, id, button) = show_with_gif();
+    harness.state_mut().show.as_mut().unwrap().laser = true;
+    harness.hover_at(button);
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Pause animated GIF").is_none(), "laser mode must not offer a clickable GIF control");
+    click_at(&mut harness, button);
+    harness.run_steps(2);
+    assert!(!harness.state().session.gif_paused.contains(&id), "the laser press must not pause the GIF");
 }
 
 /// Presenter keys navigate once, including when the Next button has focus.

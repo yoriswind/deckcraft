@@ -13,8 +13,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      CANDIDATE_MERGE: 89cd0ace84117406aea2e9e271dca3372489703e
-      CANDIDATE_TREE: 55d67f7ab4374b96e906d2bb67af3f4a8c53f9b0
+      CANDIDATE_MERGE: 8f1efa561669ee6cc5ab01039304a81060643ba2
+      CANDIDATE_TREE: 3675781eed47a779f1647e9f05a3055714605bb6
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@v2.22.4
@@ -67,9 +67,16 @@ jobs:
           failed=0
           for test in \
             show::tests::focused_volume_controls_are_keyboard_reachable_without_a_pointer \
+            show::tests::media_control_focus_does_not_cross_show_slides \
             show::tests::next_media_pointer_click_selects_other_active_clip \
             show::tests::next_media_from_an_inactive_clip_selects_the_first_active_clip \
+            show::tests::media_control_gaps_absorb_presses_but_outside_clip_clicks_still_toggle \
+            show::tests::short_clip_near_viewport_bottom_keeps_full_next_target_reachable \
             show::tests::media_controls_hide_when_pointer_is_idle \
+            show::tests::laser_keeps_pointer_targeted_media_controls_without_keyboard_or_idle_fallback \
+            show::tests::gif_button_is_hidden_while_laser_is_active \
+            show::tests::gif_button_is_hidden_while_pen_is_active \
+            show::tests::disabling_presenter_view_keeps_the_audience_show_available \
             media::tests::live_mute_restores_each_clip_last_audible_volume \
             media::tests::resume_uses_new_authored_volume_until_the_live_control_overrides_it \
             canvas::media_bar_tests::a_clip_played_then_deselected_in_the_same_batch_stops \
