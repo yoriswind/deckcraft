@@ -1,4 +1,4 @@
-name: DeckCraft #2958 focused Recent app controls
+name: DeckCraft #2958 failed Recent open regression witness
 
 on:
   workflow_dispatch:
@@ -8,12 +8,12 @@ permissions:
 
 jobs:
   exact-recent-app-regressions:
-    name: Recent chooser and retention controls on current Main
+    name: Failed open preserves the exact Recent copy
     if: github.repository == 'yoriswind/deckcraft' && github.ref == 'refs/heads/codex/deckcraft-2958-focused-indexeddb-validation'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      CANDIDATE_MERGE: 9bacafbb1418a00be7f65304f2ad0fea7d7d08a6
+      CANDIDATE_MERGE: 910dadb04e7bce48d60c1602f7a0bda9c965feef
       CANDIDATE_TREE: 388d131567e56f2a8a2200a7214bc4ac5ee3d4c6
     steps:
       - name: Harden runner
@@ -51,40 +51,58 @@ jobs:
           } >> "$GITHUB_ENV"
           sudo apt-get -q update
           sudo apt-get -q install -y --no-install-recommends libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
-          rustup toolchain install 1.100.1 --profile minimal --no-self-update --component rustfmt --component clippy
-      - name: Check formatting on the validated tree
-        shell: bash
-        run: cargo fmt --all -- --check
-      - name: Check all targets in the changed UI crate
-        shell: bash
-        run: cargo clippy --locked -p deckcraft-ui-egui --all-targets -- -D warnings
-      - name: Verify retained Recent chooser, save and accessible warnings
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+      - name: Run the exact-head test and qualify the historical behavior
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$CANDIDATE_MERGE"
           test "$(git rev-parse HEAD^{tree})" = "$CANDIDATE_TREE"
           test -z "$(git status --porcelain --untracked-files=no)"
-          printf 'Tested commit %s; tree %s\n' "$CANDIDATE_MERGE" "$CANDIDATE_TREE"
-          rustc -Vv
+          echo "Public source $CANDIDATE_MERGE, tree $CANDIDATE_TREE"
+          printf '%s  %s\n' 03a8f8ebed5421acdb5b2167670cf8e99501933de91a99bb4c73d9941cfb1269 crates/ui-egui/src/app/files.rs 5259535ac22031363b13e88dc13814f6775072a09a4f9a14335de27ed32aaa69 crates/ui-egui/src/browser_recent.rs | sha256sum --check
           unset NEXTEST
-          failed=0
-          for test in \
-            browser_recent::tests::browser_recent_removes_one_copy_and_clears_the_rest \
-            backstage::tests::a_recent_row_removes_its_file_through_the_command \
-            browser_recent::tests::failed_browser_recent_open_preserves_the_stored_copy \
-            browser_recent::tests::failed_recent_remember_after_chooser_open_uses_the_accessible_notice \
-            browser_recent::tests::recent_remember_notice_waits_for_older_copy_and_delete_feedback \
-            browser_recent::tests::browser_recent_invalidates_only_the_unretained_successful_save \
-            browser_recent::tests::browser_recent_keeps_the_previous_revision_when_an_unretained_save_fails_or_is_cancelled \
-            browser_recent::tests::browser_recent_delete_warning_is_exposed_in_the_notice_tree
-          do
-            out="$RUNNER_TEMP/deckcraft-recent-app-proof.log"
-            echo "::group::$test"
-            if ! cargo test --locked -p deckcraft-ui-egui --lib "$test" -- --exact --nocapture 2>&1 | tee "$out"; then
-              failed=1
-            elif ! grep -F "test $test ... ok" "$out" || ! grep -F 'test result: ok. 1 passed; 0 failed' "$out"; then
-              failed=1
-            fi
-            echo '::endgroup::'
-          done
-          test "$failed" -eq 0
+          target="browser_recent::tests::failed_browser_recent_open_preserves_the_stored_copy"
+          sibling="browser_recent::tests::browser_recent_promotes_reopened_copies_without_saving_edits"
+          out="$RUNNER_TEMP/deckcraft-2958-open-witness.log"
+          run_passing() {
+            cargo test --locked -p deckcraft-ui-egui --lib "$1" -- --exact --nocapture 2>&1 | tee "$out"
+            grep -F "test $1 ... ok" "$out"
+            grep -F 'test result: ok. 1 passed; 0 failed' "$out"
+          }
+
+          echo 'Published source: valid reopen and parse rejection'
+          run_passing "$sibling"
+          run_passing "$target"
+
+          path=crates/ui-egui/src/app/files.rs
+          trap 'git restore -- "$path"' EXIT
+          python3 - <<'PY'
+          from pathlib import Path
+          source = Path("crates/ui-egui/src/app/files.rs")
+          original = b'                    self.bind_browser_recent(uid, entry);\n                    self.close_backstage();\n                }\n            }\n            BrowserRecentOpen::Unavailable'
+          replacement = b'                    self.bind_browser_recent(uid, entry);\n                    self.close_backstage();\n                } else if let Some(recents) = &self.browser_recents {\n                    recents.discard(entry);\n                }\n            }\n            BrowserRecentOpen::Unavailable'
+          content = source.read_bytes()
+          if content.count(original) != 1:
+              raise SystemExit("Expected one matched Recent open outcome")
+          source.write_bytes(content.replace(original, replacement, 1))
+          PY
+          test "$(git diff --name-only)" = "$path"
+          git diff --check
+          printf '%s  %s\n' bce3477362e23ce7f362d918cb67f189696791777c23c093ee63ff7df2419e07 "$path" 5259535ac22031363b13e88dc13814f6775072a09a4f9a14335de27ed32aaa69 crates/ui-egui/src/browser_recent.rs | sha256sum --check
+          git diff -- "$path"
+
+          echo 'With the old discard restored: valid reopen still passes'
+          run_passing "$sibling"
+          echo 'With the old discard restored: failed-open row count must fail'
+          set +e
+          cargo test --locked -p deckcraft-ui-egui --lib "$target" -- --exact --nocapture 2>&1 | tee "$out"
+          result=("${PIPESTATUS[@]}")
+          set -e
+          test "${result[0]}" -eq 101
+          test "${result[1]}" -eq 0
+          grep -F 'test result: FAILED. 0 passed; 1 failed' "$out"
+          grep -F "test $target ... FAILED" "$out"
+          grep -F 'crates/ui-egui/src/browser_recent.rs:447:9' "$out"
+          grep -E '^[[:space:]]*left:[[:space:]]+0$' "$out"
+          grep -E '^[[:space:]]*right:[[:space:]]+1$' "$out"
+          echo 'Confirmed the old discard deletes the one stored copy after parse rejection'
