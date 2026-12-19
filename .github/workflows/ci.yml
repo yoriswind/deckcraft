@@ -13,8 +13,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      CANDIDATE_MERGE: 6d0d21cbfdba3126fca7b2a320a14f911ab734e2
-      CANDIDATE_TREE: b861dacd781ede548dd2a12fefae151dd4d96759
+      CANDIDATE_MERGE: 7f0ff8b02defd1573e078d8616a0753a36122ce8
+      CANDIDATE_TREE: 1a5e08bc598135f9be71adbc388ba86169bfd5da
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@v2.22.4
