@@ -1,4 +1,4 @@
-name: DeckCraft #3114 focused media verification
+name: DeckCraft #3114 slideshow Next media hit bounds witness
 
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   exact-media-regression:
-    name: Media UI and editor controls on current Main
+    name: Visible Next media needs rendered hit bounds
     if: github.repository == 'yoriswind/deckcraft' && github.ref == 'refs/heads/codex/deckcraft-3114-focused-media'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -51,35 +51,53 @@ jobs:
           } >> "$GITHUB_ENV"
           sudo apt-get -q update
           sudo apt-get -q install -y --no-install-recommends libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
-          rustup toolchain install 1.100.1 --profile minimal --no-self-update --component rustfmt
-      - name: Check formatting on the validated tree
-        shell: bash
-        run: cargo fmt --all -- --check
-      - name: Verify actual-pointer edges and retained editor and slide-show controls
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+      - name: Verify the exact failure when only the predicted bar is hit-testable
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$CANDIDATE_MERGE"
           test "$(git rev-parse HEAD^{tree})" = "$CANDIDATE_TREE"
           test -z "$(git status --porcelain --untracked-files=no)"
-          printf 'Tested commit %s; tree %s\n' "$CANDIDATE_MERGE" "$CANDIDATE_TREE"
-          rustc -Vv
+          echo "Published source $CANDIDATE_MERGE, tree $CANDIDATE_TREE"
+          path=crates/ui-egui/src/show/ui.rs
+          fixture=crates/ui-egui/src/show/tests.rs
+          printf '%s  %s\n' 6840410142cf7b9679c391961cc39f35d553e8577431b06a835ebcaf3ee97802 "$path" 8b5874079499a822da68af278e2b6b33806a156e15dfa91b462a6f63016f0109 "$fixture" | sha256sum --check
+          trap 'git restore -- "$path"' EXIT
+          python3 - <<'PY'
+          from pathlib import Path
+          page = Path("crates/ui-egui/src/show/ui.rs")
+          content = page.read_bytes()
+          original = b'if rendered.response_bounds.contains(point) {'
+          if content.count(original) != 1:
+              raise SystemExit("Expected one cached media target hit check")
+          page.write_bytes(content.replace(original, b'if rendered.predicted_bar.contains(point) {', 1))
+          PY
+          test "$(git diff --name-only)" = "$path"
+          git diff --check
+          printf '%s  %s\n' 80f6a42275de8e1d7d9999d6437f66ce9c3536cdd43fcdbb44a19db81072301a "$path" 8b5874079499a822da68af278e2b6b33806a156e15dfa91b462a6f63016f0109 "$fixture" | sha256sum --check
+          git diff -- "$path"
+
           unset NEXTEST
-          failed=0
-          for test in \
-            show::tests::paused_video_with_hide_stays_targetable \
-            show::tests::next_media_pointer_click_selects_other_active_clip \
-            show::tests::media_control_gaps_absorb_presses_but_outside_clip_clicks_still_toggle \
-            show::tests::short_clip_near_viewport_bottom_keeps_full_next_target_reachable \
-            show::tests::media_controls_hide_when_pointer_is_idle \
-            show::tests::focused_volume_controls_are_keyboard_reachable_without_a_pointer
+          out="$RUNNER_TEMP/deckcraft-3114-rendered-hit.log"
+          for control in \
+            show::tests::focused_volume_controls_are_keyboard_reachable_without_a_pointer \
+            show::tests::paused_video_with_hide_stays_targetable
           do
-            out="$RUNNER_TEMP/deckcraft-media-proof.log"
-            echo "::group::$test"
-            if ! cargo test --locked -p deckcraft-ui-egui --lib "$test" -- --exact --nocapture 2>&1 | tee "$out"; then
-              failed=1
-            elif ! grep -F "test $test ... ok" "$out" || ! grep -F 'test result: ok. 1 passed; 0 failed' "$out"; then
-              failed=1
-            fi
-            echo '::endgroup::'
+            cargo test --locked -p deckcraft-ui-egui --lib "$control" -- --exact --nocapture 2>&1 | tee "$out"
+            grep -F "test $control ... ok" "$out"
+            grep -F 'test result: ok. 1 passed; 0 failed' "$out"
           done
-          test "$failed" -eq 0
+          target="show::tests::next_media_pointer_click_selects_other_active_clip"
+          set +e
+          cargo test --locked -p deckcraft-ui-egui --lib "$target" -- --exact --nocapture 2>&1 | tee "$out"
+          result=("${PIPESTATUS[@]}")
+          set -e
+          test "${result[0]}" -eq 101
+          test "${result[1]}" -eq 0
+          grep -F "test $target ... FAILED" "$out"
+          grep -F 'test result: FAILED. 0 passed; 1 failed' "$out"
+          grep -F 'crates/ui-egui/src/show/tests.rs:712:5' "$out"
+          grep -F 'moving within the rendered control keeps its clip selected' "$out"
+          grep -E '^[[:space:]]*left:[[:space:]]+None$' "$out"
+          grep -E '^[[:space:]]*right:[[:space:]]+Some\(' "$out"
+          echo 'Confirmed that discarding the rendered hit bounds loses the selected clip over the visible Next control'
