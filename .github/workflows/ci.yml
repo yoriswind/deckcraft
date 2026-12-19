@@ -51,7 +51,7 @@ jobs:
           } >> "$GITHUB_ENV"
           sudo apt-get -q update
           sudo apt-get -q install -y --no-install-recommends libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
-          rustup toolchain install 1.100.1 --profile minimal --no-self-update --component rustfmt
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update --component rustfmt --component clippy
       - name: Check formatting on the validated tree
         shell: bash
         run: cargo fmt --all -- --check
