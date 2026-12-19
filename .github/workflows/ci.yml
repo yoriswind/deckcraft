@@ -57,6 +57,53 @@ jobs:
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
+      command: |
+        set -euo pipefail
+        target=crates/anim/src/morph.rs
+        test "$(git rev-parse HEAD:"$target")" = 6420afb6f0a507528011c9fc584e0ecb83948b59
+        test "$(git rev-parse HEAD:crates/anim/src/tests.rs)" = 523fe47bb4496038ecf3325a7be82c91850c751e
+        test -z "$(git diff --name-only)"
+        log="$RUNNER_TEMP/deckcraft-morph-formatting-proof.log"
+        trap 'git restore --source=HEAD --worktree -- "$target"' EXIT
+        run_test() {
+          cargo test --locked -p deckcraft-anim --lib "$1" -- --exact --nocapture 2>&1 | tee "$log"
+        }
+        regression='tests::morph_group_signature_ignores_nested_presentation_formatting'
+        control='tests::morph_group_layout_preserves_ordered_connector_attachments'
+        for test_name in "$regression" "$control"; do
+          run_test "$test_name"
+          grep -F "test $test_name ... ok" "$log"
+          grep -F 'test result: ok. 1 passed; 0 failed' "$log"
+        done
+        for kind in connector table; do
+          python3 - "$target" "$kind" <<'PY'
+        from pathlib import Path
+        import sys
+        path = Path(sys.argv[1])
+        source = path.read_text()
+        branches = {
+            "connector": "        if let ShapeKind::Connector { start, end } = &mut shape.kind {",
+            "table": "        if !matches!(shape.kind, ShapeKind::Shape | ShapeKind::Picture { .. } | ShapeKind::Group { .. }) {",
+        }
+        start = source.index(branches[sys.argv[2]], source.index("    fn normalize("))
+        end = source.index("            return Some(());", start)
+        branch = source[start:end]
+        line = "            shape.line = None;\n"
+        assert branch.count(line) == 1
+        path.write_text(source[:start] + branch.replace(line, "", 1) + source[end:])
+        PY
+          test "$(git diff --name-only)" = "$target"
+          git diff -- "$target"
+          status=0
+          run_test "$regression" || status=$?
+          test "$status" = 101
+          grep -F "test $regression ... FAILED" "$log"
+          grep -F 'test result: FAILED. 0 passed; 1 failed' "$log"
+          grep -F 'assertion failed: morph_pairs(&a, &b).contains(&(ShapeId(1), ShapeId(5)))' "$log"
+          git restore --source=HEAD --worktree -- "$target"
+          test -z "$(git diff --name-only)"
+          printf 'Observed exact failure with %s line retained\n' "$kind"
+        done
       # Same craft-fonts commit as release.yml.
       craft-fonts-ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
       require-craft-fonts: true
