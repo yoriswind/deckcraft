@@ -57,6 +57,35 @@ jobs:
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
+      command: |
+        set -euo pipefail
+        target=crates/ui-egui/src/canvas/squiggles.rs
+        test "$(git rev-parse HEAD:"$target")" = 58ceec607253531bb40411f63a928253babe2d6e
+        test -z "$(git diff --name-only)"
+        cargo fmt --all -- --check
+        cargo clippy --locked -p deckcraft-ui-egui --all-targets -- -D warnings
+        cargo test --locked -p deckcraft-ui-egui --lib canvas::squiggles::grammar_tests -- --test-threads=1
+        trap 'git restore --source=HEAD --worktree -- "$target"' EXIT
+        python3 - "$target" <<'PY'
+        from pathlib import Path
+        import sys
+        p = Path(sys.argv[1])
+        s = p.read_text()
+        old = "            queue.reprioritize(|job, priority| job.grammar_epoch.is_none().then_some(priority));"
+        assert s.count(old) == 1
+        p.write_text(s.replace(old, "            let _ = queue;", 1))
+        PY
+        test "$(git diff --name-only)" = "$target"
+        test_name='canvas::squiggles::grammar_tests::leaving_grammar_scope_cancels_only_obsolete_grammar_work'
+        log="$RUNNER_TEMP/deckcraft-grammar-cancel-reversion.log"
+        status=0
+        cargo test --locked -p deckcraft-ui-egui --lib "$test_name" -- --exact --nocapture 2>&1 | tee "$log" || status=$?
+        test "$status" = 101
+        grep -F "test $test_name ... FAILED" "$log"
+        grep -F 'assertion failed: !queue.contains(&old_grammar)' "$log"
+        git restore --source=HEAD --worktree -- "$target"
+        test -z "$(git diff --name-only)"
+        printf 'Reversion reproduced stale grammar work\n'
       # Same craft-fonts commit as release.yml.
       craft-fonts-ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
       require-craft-fonts: true
