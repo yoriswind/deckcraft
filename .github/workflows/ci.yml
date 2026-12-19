@@ -14,8 +14,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      CANDIDATE_MERGE: e18bee00d2f9ad095c61605b949c44e959113822
-      CANDIDATE_TREE: 2d379f59d143bbb6e84440b99243c1d145de7183
+      CANDIDATE_MERGE: ae4160f031e84678d76cf575ead183c61729cb41
+      CANDIDATE_TREE: 0394e15a88212fbca2987cbbcd2e29cd1231922d
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@v2.22.4
@@ -62,7 +62,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$CANDIDATE_MERGE"
           test "$(git rev-parse HEAD^{tree})" = "$CANDIDATE_TREE"
           test "$(git rev-parse HEAD^1)" = 3944129aa32bad7a8759c9ac90933d0610f9851e
-          test "$(git rev-parse HEAD^2)" = 2b3b9e2eecfdd56561a66873880ec64372aecd89
+          test "$(git rev-parse HEAD^2)" = b596af727ec4aec03b31afac9840c15ccfb9bda5
           test -z "$(git status --porcelain --untracked-files=no)"
           printf "Tested commit %s; tree %s\n" "$CANDIDATE_MERGE" "$CANDIDATE_TREE"
           cargo fmt --all -- --check
