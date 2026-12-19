@@ -13,8 +13,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      CANDIDATE_MERGE: 9f88191b754e339acd46b798dcf4426e052d96b4
-      CANDIDATE_TREE: a38502f5ee326d8375caeb86fb212e630776b6ae
+      CANDIDATE_MERGE: 9bacafbb1418a00be7f65304f2ad0fea7d7d08a6
+      CANDIDATE_TREE: 388d131567e56f2a8a2200a7214bc4ac5ee3d4c6
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@v2.22.4
@@ -55,6 +55,9 @@ jobs:
       - name: Check formatting on the validated tree
         shell: bash
         run: cargo fmt --all -- --check
+      - name: Check all targets in the changed UI crate
+        shell: bash
+        run: cargo clippy --locked -p deckcraft-ui-egui --all-targets -- -D warnings
       - name: Verify retained Recent chooser, save and accessible warnings
         shell: bash
         run: |
@@ -67,7 +70,13 @@ jobs:
           failed=0
           for test in \
             browser_recent::tests::browser_recent_removes_one_copy_and_clears_the_rest \
-            backstage::tests::a_recent_row_removes_its_file_through_the_command
+            backstage::tests::a_recent_row_removes_its_file_through_the_command \
+            browser_recent::tests::failed_browser_recent_open_preserves_the_stored_copy \
+            browser_recent::tests::failed_recent_remember_after_chooser_open_uses_the_accessible_notice \
+            browser_recent::tests::recent_remember_notice_waits_for_older_copy_and_delete_feedback \
+            browser_recent::tests::browser_recent_invalidates_only_the_unretained_successful_save \
+            browser_recent::tests::browser_recent_keeps_the_previous_revision_when_an_unretained_save_fails_or_is_cancelled \
+            browser_recent::tests::browser_recent_delete_warning_is_exposed_in_the_notice_tree
           do
             out="$RUNNER_TEMP/deckcraft-recent-app-proof.log"
             echo "::group::$test"
