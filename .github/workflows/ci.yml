@@ -60,22 +60,21 @@ jobs:
             printf 'CRAFT_FONTS_REQUIRED=1\nCRAFT_I18N_REQUIRED=1\nRUSTUP_TOOLCHAIN=1.95.0\n'
             printf 'CHROMEDRIVER=/usr/local/share/chromedriver-linux64/chromedriver\n'
           } >> "$GITHUB_ENV"
-      - name: Run the queued-open promotion race and reload control
+      - name: Run browser recent queue and retention controls
         shell: bash
         run: |
           set -euo pipefail
           unset NEXTEST NO_HEADLESS CHROMEDRIVER_REMOTE GECKODRIVER GECKODRIVER_REMOTE SAFARIDRIVER SAFARIDRIVER_REMOTE MSEDGEDRIVER MSEDGEDRIVER_REMOTE
           export WASM_BINDGEN_USE_BROWSER=1
           for test in \
-            recent::tests::canonical_no_ops_skip_put_but_reorders_and_repairs_still_write \
-            recent::tests::browser_recent_touch_skips_top_and_persists_a_real_reorder \
-            recent::tests::browser_recent_ignores_invalid_legacy_rows_before_limiting_valid_rows \
-            recent::tests::legacy_promotion_identity_uses_the_first_matching_id \
-            recent::tests::queued_browser_recent_open_promotes_before_a_competing_remember \
-            recent::tests::refused_legacy_discard_suppresses_only_its_promoted_revision \
-            recent::tests::legacy_open_promotes_normally_when_no_matching_invalidation_exists \
-            recent::tests::omitted_save_discards_its_revision_without_deleting_a_newer_copy \
-            recent::tests::browser_recent_reload_reads_distinct_updated_bytes_and_deletes_them
+            recent::tests::browser_recent_remember_refusal_warns_once_without_queueing \
+            recent::tests::browser_recent_remember_write_failure_warns_once \
+            recent::tests::browser_recent_successful_remember_does_not_warn \
+            recent::tests::saturated_save_invalidation_survives_a_fresh_storage_open \
+            recent::tests::saturated_save_invalidation_reports_when_storage_refuses_the_discard \
+            recent::tests::hidden_revisions_cover_rows_queued_writes_and_one_in_flight_write \
+            recent::tests::full_queue_open_refusal_is_consumable_and_accepted_open_is_not_clobbered \
+            recent::tests::saturated_save_invalidations_keep_fifo_and_report_overflow
           do
             log="$RUNNER_TEMP/${test##*:}.log"
             cargo test --locked -p deckcraft-web --bin deckcraft-web \
