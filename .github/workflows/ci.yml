@@ -1,13 +1,17 @@
-name: DeckCraft #2958 focused IndexedDB proof
+name: DeckCraft #2958 focused Recent app controls
+
 on:
   workflow_dispatch:
+
 permissions:
   contents: read
+
 jobs:
-  exact-indexeddb-regressions:
+  exact-recent-app-regressions:
+    name: Recent chooser and retention controls on current Main
     if: github.repository == 'yoriswind/deckcraft' && github.ref == 'refs/heads/codex/deckcraft-2958-focused-indexeddb-validation'
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 45
     env:
       CANDIDATE_MERGE: 6d0d21cbfdba3126fca7b2a320a14f911ab734e2
       CANDIDATE_TREE: b861dacd781ede548dd2a12fefae151dd4d96759
@@ -16,72 +20,67 @@ jobs:
         uses: step-security/harden-runner@v2.22.4
         with:
           egress-policy: audit
-      - name: Check out exact composed source
+      - name: Check out exact PR source
         uses: actions/checkout@v7.0.1
         with:
           ref: ${{ env.CANDIDATE_MERGE }}
           persist-credentials: false
-      - name: Check out project font pin
+      - name: Check out the project font pin
         uses: actions/checkout@v7.0.1
         with:
           repository: storytold/craft-fonts
           ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
           path: craft-fonts
           persist-credentials: false
-      - name: Check out project translation pin
+      - name: Check out the project translation pin
         uses: actions/checkout@v7.0.1
         with:
           repository: storytold/craft-i18n
           ref: e388c15f1b3a5f0c4b6a8f7a9f1a2024f7aca832
           path: craft-i18n
           persist-credentials: false
-      - name: Install exact Rust and browser test tools
+      - name: Set up the Ubuntu library test
+        shell: bash
+        run: |
+          test "$(git -C craft-fonts rev-parse HEAD)" = 37827adc41fd165f9a9234ac40f94dbad353aa69
+          test "$(git -C craft-i18n rev-parse HEAD)" = "$(tr -d '[:space:]' < craft-i18n.rev)"
+          {
+            printf 'CRAFT_FONTS_DIR=%s/craft-fonts\n' "$GITHUB_WORKSPACE"
+            printf 'CRAFT_I18N_DIR=%s/craft-i18n\n' "$GITHUB_WORKSPACE"
+            printf 'CRAFT_FONTS_REQUIRED=1\nCRAFT_I18N_REQUIRED=1\nRUSTUP_TOOLCHAIN=1.100.1\n'
+          } >> "$GITHUB_ENV"
+          sudo apt-get -q update
+          sudo apt-get -q install -y --no-install-recommends libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update --component rustfmt
+      - name: Check formatting on the validated tree
+        shell: bash
+        run: cargo fmt --all -- --check
+      - name: Verify retained Recent chooser, save and accessible warnings
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$CANDIDATE_MERGE"
           test "$(git rev-parse HEAD^{tree})" = "$CANDIDATE_TREE"
           test -z "$(git status --porcelain --untracked-files=no)"
-          test "$(git -C craft-fonts rev-parse HEAD)" = 37827adc41fd165f9a9234ac40f94dbad353aa69
-          test "$(git -C craft-i18n rev-parse HEAD)" = "$(tr -d '[:space:]' < craft-i18n.rev)"
-          sudo apt-get -q update
-          sudo apt-get -q install -y --no-install-recommends libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
-          rustup toolchain install 1.95.0 --profile minimal --no-self-update
-          rustup target add wasm32-unknown-unknown --toolchain 1.95.0
-          cargo +1.95.0 install --locked --version 0.2.129 wasm-bindgen-cli
-          test "$(wasm-bindgen-test-runner --version)" = "wasm-bindgen-test-runner 0.2.129"
-          chrome_version="$(google-chrome --version | awk '{print $3}')"
-          driver_version="$(/usr/local/share/chromedriver-linux64/chromedriver --version | awk '{print $2}')"
-          [[ "$chrome_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ && "$driver_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          test "${chrome_version%.*}" = "${driver_version%.*}"
-          printf 'Google Chrome %s / ChromeDriver %s\n' "$chrome_version" "$driver_version"
-          {
-            printf 'CRAFT_FONTS_DIR=%s/craft-fonts\n' "$GITHUB_WORKSPACE"
-            printf 'CRAFT_I18N_DIR=%s/craft-i18n\n' "$GITHUB_WORKSPACE"
-            printf 'CRAFT_FONTS_REQUIRED=1\nCRAFT_I18N_REQUIRED=1\nRUSTUP_TOOLCHAIN=1.95.0\n'
-            printf 'CHROMEDRIVER=/usr/local/share/chromedriver-linux64/chromedriver\n'
-          } >> "$GITHUB_ENV"
-      - name: Run browser recent queue and retention controls
-        shell: bash
-        run: |
-          set -euo pipefail
-          unset NEXTEST NO_HEADLESS CHROMEDRIVER_REMOTE GECKODRIVER GECKODRIVER_REMOTE SAFARIDRIVER SAFARIDRIVER_REMOTE MSEDGEDRIVER MSEDGEDRIVER_REMOTE
-          export WASM_BINDGEN_USE_BROWSER=1
+          printf 'Tested commit %s; tree %s\n' "$CANDIDATE_MERGE" "$CANDIDATE_TREE"
+          rustc -Vv
+          unset NEXTEST
+          failed=0
           for test in \
-            recent::tests::browser_recent_remember_refusal_warns_once_without_queueing \
-            recent::tests::browser_recent_remember_write_failure_warns_once \
-            recent::tests::browser_recent_successful_remember_does_not_warn \
-            recent::tests::saturated_save_invalidation_survives_a_fresh_storage_open \
-            recent::tests::saturated_save_invalidation_reports_when_storage_refuses_the_discard \
-            recent::tests::hidden_revisions_cover_rows_queued_writes_and_one_in_flight_write \
-            recent::tests::full_queue_open_refusal_is_consumable_and_accepted_open_is_not_clobbered \
-            recent::tests::saturated_save_invalidations_keep_fifo_and_report_overflow
+            browser_recent::tests::failed_browser_recent_open_preserves_the_stored_copy \
+            browser_recent::tests::failed_recent_remember_after_chooser_open_uses_the_accessible_notice \
+            browser_recent::tests::recent_remember_notice_waits_for_older_copy_and_delete_feedback \
+            browser_recent::tests::browser_recent_invalidates_only_the_unretained_successful_save \
+            browser_recent::tests::browser_recent_keeps_the_previous_revision_when_an_unretained_save_fails_or_is_cancelled \
+            browser_recent::tests::browser_recent_removes_one_copy_and_clears_the_rest \
+            browser_recent::tests::browser_recent_delete_warning_is_exposed_in_the_notice_tree
           do
-            log="$RUNNER_TEMP/${test##*:}.log"
-            cargo test --locked -p deckcraft-web --bin deckcraft-web \
-              --target wasm32-unknown-unknown \
-              --config 'target.wasm32-unknown-unknown.runner = "wasm-bindgen-test-runner"' \
-              "$test" -- --exact --nocapture 2>&1 | tee "$log"
-            grep -F "Running headless tests in Chrome" "$log"
-            grep -F "test $test ... ok" "$log"
-            grep -E 'test result: ok\. 1 passed; 0 failed' "$log"
+            out="$RUNNER_TEMP/deckcraft-recent-app-proof.log"
+            echo "::group::$test"
+            if ! cargo test --locked -p deckcraft-ui-egui --lib "$test" -- --exact --nocapture 2>&1 | tee "$out"; then
+              failed=1
+            elif ! grep -F "test $test ... ok" "$out" || ! grep -F 'test result: ok. 1 passed; 0 failed' "$out"; then
+              failed=1
+            fi
+            echo '::endgroup::'
           done
+          test "$failed" -eq 0
