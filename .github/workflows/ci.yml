@@ -63,8 +63,8 @@ jobs:
         test "$(git rev-parse HEAD:"$path")" = 2febda91a68ae9a4afcaaf3f77a116498e55db10
         test -z "$(git diff --name-only)"
         trap 'git restore --source=HEAD --worktree -- "$path"' EXIT
-        target=fontdb::font_dir_tests::a_same_generation_clear_does_not_cache_a_stale_negative
-        sibling=fontdb::font_dir_tests::a_same_generation_clear_keeps_the_reloaded_record
+        target=fontdb::coverage_index_tests::a_same_generation_clear_does_not_cache_a_stale_negative
+        sibling=fontdb::coverage_index_tests::a_same_generation_clear_keeps_the_reloaded_record
         log="$RUNNER_TEMP/deckcraft-font-epoch-proof.log"
         run_test() {
           cargo test --locked -p deckcraft-fonts --lib "$1" -- --exact --nocapture 2>&1 | tee "$log"
