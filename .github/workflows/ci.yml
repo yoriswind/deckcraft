@@ -1,4 +1,4 @@
-name: "DeckCraft #3098 forced-color PDF dependency proof"
+name: "DeckCraft #3098 desktop and browser SDK validation"
 
 on:
   workflow_dispatch:
@@ -24,7 +24,7 @@ jobs:
         uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - name: Install the Rust toolchain
         shell: bash
@@ -34,15 +34,16 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD:Cargo.toml)" = c1f881f33d7e13933b4a11db398ce7d355885529
-          test "$(git rev-parse HEAD:Cargo.lock)" = 0b81cc9597819f2ef2533b9ad7ac2ed118b7c240
+          test "$(git rev-parse HEAD:Cargo.toml)" = 3fcaf577656c25dc9d57777217368de6036b6c49
+          test "$(git rev-parse HEAD:Cargo.lock)" = 18a79dd3197dac4444d4e15cc2bcc6de30847af5
           test "$(git rev-parse HEAD:xtask/src/pdf_deps.rs)" = 35d311c10000e7d06287c7c6fd891b5ff81bb1a5
-          test "$(git rev-parse HEAD^)" = c0bd3c16d23ef94abb7887fccccd50fc6b97c91f
-          test "$(git rev-parse HEAD^:xtask/src/pdf_deps.rs)" = 59bf8d2787cdab442d2c8644045a66a4e50041d4
+          test "$(git rev-parse HEAD^)" = 5a353d1894eaff7640c8f1c36ec74aff12916dcb
+          test "$(git rev-parse HEAD^^)" = c0bd3c16d23ef94abb7887fccccd50fc6b97c91f
+          test "$(git rev-parse HEAD^^:xtask/src/pdf_deps.rs)" = 59bf8d2787cdab442d2c8644045a66a4e50041d4
           test "$CARGO_TERM_COLOR" = always
           # Reproduce the upstream diagnostic with only the previous checker substituted.
           trap 'git restore --source=HEAD --worktree -- xtask/src/pdf_deps.rs' EXIT
-          git restore --source=HEAD^ --worktree -- xtask/src/pdf_deps.rs
+          git restore --source=HEAD^^ --worktree -- xtask/src/pdf_deps.rs
           if cargo run --locked --package xtask -- pdf-deps > "$RUNNER_TEMP/previous-pdf-deps.log" 2>&1; then
             echo "Previous checker unexpectedly accepted colored dependency output"
             exit 1
@@ -56,6 +57,109 @@ jobs:
           cargo fmt --all -- --check
           # Run the same gate as cargo xtask pdf-deps, with --locked on the outer Cargo invocation.
           cargo run --locked --package xtask -- pdf-deps
-          cargo test --locked --package xtask pdf_deps::tests
-          cargo clippy --locked --keep-going --package xtask --all-targets -- -D warnings
+          cargo test --locked --package xtask pdf_deps::tests -- --color never | tee "$RUNNER_TEMP/pdf-tests.log"
+          grep -F 'test result: ok. 6 passed;' "$RUNNER_TEMP/pdf-tests.log"
+          git diff --exit-code
+
+  exact-regression:
+    name: Verify SDK compatibility (${{ matrix.check }})
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [tests, clippy, wasm]
+    if: github.repository == 'yoriswind/deckcraft' && github.ref == 'refs/heads/codex/deckcraft-3098-focused-thumbnail-validation'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2.22.4
+        with:
+          egress-policy: audit
+      - name: Check out exact composed source
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check out the project font pin
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: storytold/craft-fonts
+          ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
+          path: craft-fonts
+          persist-credentials: false
+      - name: Check out the project translation pin
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: storytold/craft-i18n
+          ref: e388c15f1b3a5f0c4b6a8f7a9f1a2024f7aca832
+          path: craft-i18n
+          persist-credentials: false
+      - name: Install the pinned toolchain and application prerequisites
+        shell: bash
+        run: |
+          test "$(git -C craft-fonts rev-parse HEAD)" = 37827adc41fd165f9a9234ac40f94dbad353aa69
+          test "$(git -C craft-i18n rev-parse HEAD)" = "$(tr -d '[:space:]' < craft-i18n.rev)"
+          {
+            printf 'CRAFT_FONTS_DIR=%s/craft-fonts\n' "$GITHUB_WORKSPACE"
+            printf 'CRAFT_I18N_DIR=%s/craft-i18n\n' "$GITHUB_WORKSPACE"
+            printf 'CRAFT_FONTS_REQUIRED=1\nCRAFT_I18N_REQUIRED=1\nRUSTUP_TOOLCHAIN=1.100.1\n'
+          } >> "$GITHUB_ENV"
+          sudo apt-get -q update
+          sudo apt-get -q install -y --no-install-recommends libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+          rustup toolchain install 1.100.1 --profile minimal --component clippy --target wasm32-unknown-unknown --no-self-update
+      - name: Verify exact composed source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD:Cargo.toml)" = 3fcaf577656c25dc9d57777217368de6036b6c49
+          test "$(git rev-parse HEAD:Cargo.lock)" = 18a79dd3197dac4444d4e15cc2bcc6de30847af5
+          test "$(git rev-parse HEAD:crates)" = c79e2ec0abf9577717a2278f6686e78b83f19d1d
+          test "$(git rev-parse HEAD:apps)" = 48bde7b40edd0f78a0554bc64a9306540f1e23c5
+          test "$(git rev-parse HEAD:xtask)" = a6be3234a92d89b57c0644d5a3e52725d9cdd204
+          test -z "$(git status --porcelain --untracked-files=no)"
+      - name: Check presentation styles, charts, rendering and UI regressions
+        if: matrix.check == 'tests'
+        shell: bash
+        run: |
+          set -euo pipefail
+          check_batch() {
+            local count="$1"
+            shift
+            cargo test --locked "$@" --color never | tee "$RUNNER_TEMP/test-batch.log"
+            grep -F "test result: ok. $count passed;" "$RUNNER_TEMP/test-batch.log"
+          }
+          check_batch 13 -p deckcraft-pptx --test it -- chart_embed:: default_text_style::
+          check_batch 3 -p deckcraft-model --lib -- --exact \
+            tests::placeholder_inherits_position_and_styles \
+            tests::table_text_takes_the_masters_other_style_and_shapes_the_default_text_style \
+            tests::placeholders_do_not_inherit_the_presentation_default_text_style
+          check_batch 2 -p deckcraft-render --lib -- --exact \
+            tests::a_legend_entry_draws_its_own_text_colour_and_size \
+            tests::hidden_category_labels_do_not_paint_over_the_plot
+          check_batch 11 -p deckcraft-ui-egui --lib -- \
+            panels::thumbs::tests::master_pane_thumbnails_keep_names_and_select_layouts \
+            panels::thumbs::tests::master_thumbnail_widths_grow_beyond_the_shared_cap \
+            dialogs::closing::tests:: \
+            backstage::tests::close_closes_and_asks_about_unsaved_changes \
+            backstage::tests::host_close_prompt_keeps_the_presentation_when_the_save_fails \
+            backstage::tests::print_previews_pages_and_prints_a_pdf \
+            inbox_tests::a_pathless_drop_with_bytes_inserts_and_an_unread_one_is_reported
+          git diff --exit-code
+      - name: Lint every workspace target
+        if: matrix.check == 'clippy'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --locked --workspace --all-targets --keep-going -- -D warnings
+          git diff --exit-code
+      - name: Check the browser shell and the workspace WASM set
+        if: matrix.check == 'wasm'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --locked -p deckcraft-web --target wasm32-unknown-unknown
+          cargo run --locked --package xtask -- wasm
           git diff --exit-code
