@@ -120,10 +120,16 @@ fn the_media_bar_never_paints_or_clicks_into_the_notes_pane() {
     let toolbar = h.get_by_role_and_label(Role::Toolbar, name.as_str());
     let bar = test_harness::layout_rect(&h.ctx, toolbar);
     let visible = toolbar.rect();
-    assert!(visible.max.y <= canvas.max.y + 0.5, "toolbar bounds {visible:?} extend past {canvas:?}");
+    // An empty parent clip collapses the accessible bounds to the centre of the laid-out bar.
+    let overlap = bar.intersect(canvas);
+    let expected = if overlap.is_positive() { overlap } else { egui::Rect::from_center_size(bar.center(), egui::Vec2::ZERO) };
+    assert_eq!(visible, expected, "accessible bounds for bar {bar:?} clipped by {canvas:?}");
     // Match the bar's own paint before clipping, excluding the notes and window backgrounds.
     let shapes: Vec<_> = h.output().shapes.iter().filter(|cs| bar.expand(1.0).contains_rect(cs.shape.visual_bounding_rect())).collect();
-    assert!(!shapes.is_empty(), "expected paint for the selected clip's bar {bar:?}, visible bounds {visible:?}");
+    assert!(
+        shapes.iter().any(|cs| cs.shape.visual_bounding_rect().is_positive()),
+        "expected paint for the selected clip's bar {bar:?}, visible bounds {visible:?}"
+    );
     assert!(shapes.iter().all(|cs| cs.clip_rect.max.y <= canvas.max.y + 0.5), "the bar is painted into the notes pane: {shapes:?}");
 
     // Press where Play itself would be without the canvas clip.
