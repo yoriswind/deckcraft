@@ -57,6 +57,39 @@ jobs:
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
+      command: |
+        set -euo pipefail
+        target=crates/ui-egui/src/canvas/grammar.rs
+        test "$(git rev-parse HEAD:"$target")" = 4c070dcb2da523d8cac0514454f038e3131eb531
+        test -z "$(git diff --name-only)"
+        cargo fmt --all -- --check
+        cargo clippy --locked -p deckcraft-ui-egui --all-targets -- -D warnings
+        cargo test --locked -p deckcraft-ui-egui --lib canvas::grammar::tests -- --test-threads=1
+        cargo test --locked -p deckcraft-ui-egui --lib canvas::squiggles::grammar_tests -- --test-threads=1
+        trap 'git restore --source=HEAD --worktree -- "$target"' EXIT
+        python3 - "$target" <<'PY'
+        from pathlib import Path
+        import sys
+        path = Path(sys.argv[1])
+        source = path.read_text()
+        old = 'if runs.iter().any(|run| !run.content().is_empty() && prose_language(run, fallback).is_some()) {'
+        new = 'if !runs.is_empty() && runs.iter().all(|run| prose_language(run, fallback).is_some()) {'
+        assert source.count(old) == 1
+        path.write_text(source.replace(old, new, 1))
+        PY
+        test "$(git diff --name-only)" = "$target"
+        test_name='canvas::grammar::tests::mixed_runs_keep_prose_marks_at_original_character_offsets'
+        log="$RUNNER_TEMP/deckcraft-mixed-grammar-reversion.log"
+        status=0
+        cargo test --locked -p deckcraft-ui-egui --lib "$test_name" -- --exact --nocapture 2>&1 | tee "$log" || status=$?
+        test "$status" -ne 0
+        grep -F "test $test_name ... FAILED" "$log"
+        grep -F 'test result: FAILED. 0 passed; 1 failed' "$log"
+        grep -E 'left:[[:space:]]+0$' "$log"
+        grep -E 'right:[[:space:]]+1$' "$log"
+        git restore --source=HEAD --worktree -- "$target"
+        test -z "$(git diff --name-only)"
+        printf 'Restoring whole-paragraph exclusion lost the eligible mixed-run paragraph\n'
       # Same craft-fonts commit as release.yml.
       craft-fonts-ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
       require-craft-fonts: true
