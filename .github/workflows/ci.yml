@@ -60,7 +60,7 @@ jobs:
       command: |
         set -euo pipefail
         target=crates/anim/src/morph.rs
-        test "$(git rev-parse HEAD:"$target")" = 6420afb6f0a507528011c9fc584e0ecb83948b59
+        test "$(git rev-parse HEAD:"$target")" = 57972621513710434132805ec31990b551197583
         test "$(git rev-parse HEAD:crates/anim/src/tests.rs)" = c1471e5e1eec10d1732f3a500e6c9f86d91d1617
         test -z "$(git diff --name-only)"
         log="$RUNNER_TEMP/deckcraft-morph-formatting-proof.log"
@@ -104,6 +104,15 @@ jobs:
           test -z "$(git diff --name-only)"
           printf 'Observed exact failure with %s line retained\n' "$kind"
         done
+        literal='morph::hash_tests::shape_hash_preserves_quoted_descriptions'
+        status=0
+        run_test "$literal" || status=$?
+        test "$status" = 101
+        grep -F "test $literal ... FAILED" "$log"
+        grep -F 'test result: FAILED. 0 passed; 1 failed' "$log"
+        grep -F 'literal descriptions must remain distinct in the signature hash' "$log"
+        test -z "$(git diff --name-only)"
+        printf 'Observed exact literal-description normalization failure\n'
       # Same craft-fonts commit as release.yml.
       craft-fonts-ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
       require-craft-fonts: true

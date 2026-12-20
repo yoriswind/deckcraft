@@ -832,3 +832,17 @@ pub fn morph_frame(pres: &Presentation, a: &Slide, b: &Slide, t: f64, hidden_b: 
     f.paths = paths;
     f
 }
+
+#[cfg(test)]
+mod hash_tests {
+    use super::{Geom, Shape, shape_hash};
+
+    #[test]
+    fn shape_hash_preserves_quoted_descriptions() {
+        let numeric = |adjustment| Shape { geom: Geom::Preset { name: "rect".into(), adj: vec![adjustment] }, ..Default::default() };
+        assert_eq!(shape_hash(&numeric(-0.0)), shape_hash(&numeric(0.0)), "numeric signed zero has the same signature");
+
+        let described = |descr: &str| Shape { descr: descr.into(), ..Default::default() };
+        assert_ne!(shape_hash(&described("-0.0")), shape_hash(&described("0.0")), "literal descriptions must remain distinct in the signature hash");
+    }
+}
