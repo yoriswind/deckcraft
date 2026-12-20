@@ -311,7 +311,8 @@ fn section_menu(ui: &mut Ui, app: &mut SlideApp, at: usize, opener: &Response, a
 
 fn master_thumb_size(points: f32) -> (ThumbPoints, f32) {
     let size = ThumbPoints::new(points as u16);
-    (size, points / size.get() as f32)
+    let scale = if points.is_finite() && points > ThumbPoints::MAX as f32 { points / size.get() as f32 } else { 1.0 };
+    (size, scale)
 }
 
 fn master_list(app: &mut SlideApp, ui: &mut Ui, cx: &mut BodyCx<'_>) {
@@ -392,9 +393,13 @@ mod tests {
 
     #[test]
     fn master_thumbnail_widths_grow_beyond_the_shared_cap() {
+        assert_eq!(master_thumb_size(8.0), (ThumbPoints::new(12), 1.0));
+        assert_eq!(master_thumb_size(12.0), (ThumbPoints::new(12), 1.0));
         assert_eq!(master_thumb_size(80.0), (ThumbPoints::new(80), 1.0));
         assert_eq!(master_thumb_size(240.0), (ThumbPoints::new(100), 2.4));
         assert_eq!(master_thumb_size(400.0), (ThumbPoints::new(100), 4.0));
+        assert_eq!(master_thumb_size(f32::INFINITY), (ThumbPoints::new(u16::MAX), 1.0));
+        assert_eq!(master_thumb_size(f32::NAN), (ThumbPoints::new(12), 1.0));
     }
 
     fn slides(count: usize) -> Result<Session, String> {
@@ -469,6 +474,24 @@ mod tests {
         let wider = h.get_by_role_and_label(Role::TreeItem, &layout_name).rect();
         assert!(wider.height() > wide.height(), "the preview grows when pane width exceeds the 100-point base cap");
         assert_eq!(deck(&h)?.selection.target, Target::Layout { master: 0, layout: 0 });
+
+        h.key_press(Key::ArrowUp);
+        h.run_steps(3);
+        assert_eq!(deck(&h)?.selection.target, Target::Master { master: 0 });
+        let resized_layout = h.get_by_role_and_label(Role::TreeItem, &layout_name).rect();
+        let old_bottom = resized_layout.top() + wide.height();
+        assert!(resized_layout.bottom() > old_bottom, "the newly exposed part of the layout row remains after selecting the master");
+        let at = Pos2::new(resized_layout.center().x, (old_bottom + resized_layout.bottom()) / 2.0);
+        assert!(resized_layout.contains(at) && h.ctx.content_rect().contains(at), "the click is inside the newly exposed visible row");
+        h.hover_at(at);
+        h.run_steps(1);
+        for pressed in [true, false] {
+            h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            h.run_steps(1);
+        }
+        h.run_steps(3);
+        assert_eq!(deck(&h)?.selection.target, Target::Layout { master: 0, layout: 0 });
+
         h.state_mut().ui.thumbs_width = 120.0;
         h.run_steps(5);
         let narrow = h.get_by_role_and_label(Role::TreeItem, &layout_name).rect();

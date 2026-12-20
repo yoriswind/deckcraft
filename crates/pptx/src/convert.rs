@@ -790,6 +790,7 @@ fn run_props_from(r: cd_text::RunProps) -> dm_text::RunProps {
         soft_edge: r.soft_edge,
         no_proof: r.no_proof,
         normalize_height: r.normalize_height,
+        own_effects: None,
     }
 }
 
@@ -1339,36 +1340,52 @@ fn chart_to(c: &dm_chart::Chart) -> cd_chart::Chart {
     };
     if !c.verbatim
         && let Some(raw) = &c.raw
-        && let Some(parsed) = cd_chart::read::read_chart_xml(raw.as_bytes()).or_else(|| cd_chart::chartex::read_chartex_xml(raw.as_bytes()))
+        && let Some(mut parsed) = cd_chart::read::read_chart_xml(raw.as_bytes()).or_else(|| cd_chart::chartex::read_chartex_xml(raw.as_bytes()))
     {
-        out.category_format = parsed.category_format;
+        out.category_format = parsed.category_format.clone();
         out.date_1904 = parsed.date_1904;
-        out.data_table = parsed.data_table;
+        out.data_table = parsed.data_table.clone();
         out.first_slice_angle = parsed.first_slice_angle;
-        out.pivot_source = parsed.pivot_source;
-        for (dst, src) in out.series.iter_mut().zip(parsed.series) {
-            dst.refs = src.refs;
+        out.pivot_source = parsed.pivot_source.clone();
+        for (dst, src) in out.series.iter_mut().zip(&parsed.series) {
+            dst.refs = src.refs.clone();
+        }
+        // The adapter understands series-level label deletion, but the shared reader does
+        // not. Compare using the same interpretation as import before letting its writer
+        // discard the original chart and its workbook/style/colour relationships.
+        if apply_series_dlbls_delete(raw, parsed.series.iter_mut().map(|s| &mut s.data_labels)) {
+            let kept = std::mem::take(&mut out.kept);
+            out.verbatim = out == parsed;
+            out.kept = kept;
+            if !out.verbatim {
+                // The shared reader could otherwise mistake an edit back to inherited
+                // labels for unchanged state and resurrect the original deletion.
+                out.raw = None;
+            }
         }
     }
     out
 }
 
-fn apply_series_dlbls_delete(raw: &str, series: &mut [dm_chart::Series]) {
+fn apply_series_dlbls_delete<'a>(raw: &str, series: impl Iterator<Item = &'a mut Option<bool>>) -> bool {
     let Ok(root) = craft_drawingml::xmlx::parse(raw.as_bytes()) else {
-        return;
+        return false;
     };
     let Some(pa) = root.path(&[craft_xml::Local("chart"), craft_xml::Local("plotArea")]) else {
-        return;
+        return false;
     };
+    let mut changed = false;
     let sers = pa.elements().flat_map(|g| g.children(craft_xml::Local("ser")));
     for (ser_el, dst) in sers.zip(series) {
         let deleted = ser_el
             .path(&[craft_xml::Local("dLbls"), craft_xml::Local("delete")])
             .map(|v| v.attr_local("val").and_then(craft_xml::value::to_bool).unwrap_or(true));
         if deleted == Some(true) {
-            dst.data_labels = Some(false);
+            changed |= *dst != Some(false);
+            *dst = Some(false);
         }
     }
+    changed
 }
 
 fn chart_from(c: cd_chart::Chart) -> dm_chart::Chart {
@@ -1382,7 +1399,7 @@ fn chart_from(c: cd_chart::Chart) -> dm_chart::Chart {
         legend_entries: c
             .legend_entries
             .into_iter()
-            .map(|e| dm_chart::LegendEntry { idx: e.idx, size: e.size, bold: e.bold, color: e.color.map(color_ref_from) })
+            .map(|e| dm_chart::LegendEntry { idx: e.idx, size: e.size, bold: e.bold, color: e.color.map(color_ref_from), deleted: false })
             .collect(),
         text_size: c.text_size,
         title_size: c.title_size,
@@ -1405,7 +1422,10 @@ fn chart_from(c: cd_chart::Chart) -> dm_chart::Chart {
         y_log_base: c.y_log_base,
         y_format: c.y_format,
         y_hidden: c.y_hidden,
+        y_deleted: false,
         cat_reversed: c.cat_reversed,
+        cat_hidden: false,
+        cat_deleted: false,
         y2_min: c.y2_min,
         y2_max: c.y2_max,
         y2_major: c.y2_major,
@@ -1423,7 +1443,7 @@ fn chart_from(c: cd_chart::Chart) -> dm_chart::Chart {
         kept: chart_kept_from(c.kept),
     };
     if let Some(raw) = &out.raw {
-        apply_series_dlbls_delete(raw, &mut out.series);
+        apply_series_dlbls_delete(raw, out.series.iter_mut().map(|s| &mut s.data_labels));
     }
     out
 }
