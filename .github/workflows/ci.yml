@@ -57,6 +57,53 @@ jobs:
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
+      command: |
+        set -euo pipefail
+        source=crates/engine/src/cmd/format/text_effects.rs
+        test "$(git rev-parse HEAD:"$source")" = 9c7159d021f9e1ec7ccb9e1665aad5db1210a4d7
+        test -z "$(git diff --name-only)"
+        trap 'git restore --source=HEAD --worktree -- "$source"' EXIT
+        target_test=tests::color_only_text_outline_keeps_inherited_width_and_clear_removes_explicit_outline
+        control_test=tests::text_outline_width_and_shadow_transparency_preserve_their_other_properties
+        log="$RUNNER_TEMP/deckcraft-3110-outline-proof.log"
+        run_test() {
+          cargo test --locked -p deckcraft-engine --lib "$1" -- --exact --nocapture 2>&1 | tee "$log"
+        }
+        pass() {
+          run_test "$1"
+          grep -F "test $1 ... ok" "$log"
+          grep -F 'test result: ok. 1 passed; 0 failed' "$log"
+        }
+        pass "$target_test"
+        pass "$control_test"
+        python3 - "$source" <<'PY'
+        from pathlib import Path
+        import sys
+        path = Path(sys.argv[1])
+        text = path.read_text()
+        recolor = '''    if c.is_some() && width.is_none() {
+                return format_run_resolved(s, &move |r, effective| {
+                    let current_width = effective.outline.as_ref().and_then(|line| line.width).unwrap_or(0.75);
+                    r.outline = c.clone().map(|color| Line::solid(color, current_width));
+                });
+            }
+        '''
+        assert text.count(recolor) == 1
+        path.write_text(text.replace(recolor, "", 1))
+        PY
+        test "$(git diff --name-only)" = "$source"
+        git diff --check
+        pass "$control_test"
+        status=0
+        run_test "$target_test" || status=$?
+        test "$status" -ne 0
+        grep -F "test $target_test ... FAILED" "$log"
+        grep -F 'test result: FAILED. 0 passed; 1 failed' "$log"
+        grep -E 'left:[[:space:]]+Some\(0\.75\)' "$log"
+        grep -E 'right:[[:space:]]+Some\(3\.0\)' "$log"
+        git restore --source=HEAD --worktree -- "$source"
+        test -z "$(git diff --name-only)"
+        printf 'The old color path loses the inherited 3 pt width\n'
       # Same craft-fonts commit as release.yml.
       craft-fonts-ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
       require-craft-fonts: true
