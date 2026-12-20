@@ -440,6 +440,15 @@ mod tests {
         h.get_by_role_and_label(Role::ListBox, ThumbWords::english().slides.as_str()).rect()
     }
 
+    // The platform clips each item to its viewport, even reducing an offscreen tile to
+    // an edge of the list. Check the whole laid-out tile against the visible list.
+    fn fully_visible_tile(h: &Harness<'_, Framed>, number: usize) -> Option<Rect> {
+        let label = number.to_string();
+        let node = h.query_by_role_and_label(Role::ListItem, &label)?;
+        let layout = crate::test_harness::layout_rect(&h.ctx, node);
+        view(h).contains_rect(layout).then_some(layout)
+    }
+
     /// Master thumbnails retain their accessible names and hierarchy while fitting the resized pane.
     #[test]
     fn master_pane_thumbnails_keep_names_and_select_layouts() -> Result<(), String> {
@@ -506,7 +515,7 @@ mod tests {
         Ok(())
     }
 
-    fn scroll_to_first_thumbnail(h: &mut Harness<'_, Framed>) {
+    fn scroll_to_first_thumbnail(h: &mut Harness<'_, Framed>) -> Result<Rect, String> {
         h.hover_at(view(h).center());
         h.event(Event::MouseWheel {
             unit: MouseWheelUnit::Point,
@@ -516,7 +525,7 @@ mod tests {
             source: MouseWheelSource::Wheel,
         });
         h.run_steps(12);
-        assert!(view(h).contains_rect(tile(h, 1)), "the user's scroll reaches the first slide");
+        fully_visible_tile(h, 1).ok_or_else(|| "the user's scroll did not reveal the first slide".into())
     }
 
     /// A command jump reveals once; another pass or an unchanged current slide never fights a user's wheel.
@@ -525,27 +534,20 @@ mod tests {
         let mut h = editor(slides(30)?, 800.0);
         h.state_mut().run("slide.go", json!({"index": 29}))?;
         h.run_steps(12);
-        let jumped = tile(&h, 30);
-        assert!(view(&h).contains_rect(jumped), "the command reveals the last tile inside the grid");
-        let visible = h
+        assert!(fully_visible_tile(&h, 30).is_some(), "the command reveals the last tile inside the grid");
+        let (visible, before) = h
             .query_all_by_role(Role::ListItem)
-            .find_map(|node| {
-                let rect = node.rect();
-                node.accesskit_node()
-                    .label()
-                    .and_then(|label| label.parse::<usize>().ok())
-                    .filter(|number| *number < 30 && view(&h).contains_rect(rect))
-            })
+            .filter_map(|node| node.accesskit_node().label()?.parse::<usize>().ok())
+            .filter(|number| *number < 30)
+            .find_map(|number| fully_visible_tile(&h, number).map(|rect| (number, rect)))
             .ok_or("a neighbour of the last tile is visible")?;
-        let before = tile(&h, visible);
         h.state_mut().run("slide.go", json!({"index": visible - 1}))?;
         h.run_steps(12);
-        assert_eq!(tile(&h, visible), before, "revealing an in-view slide leaves the view still");
-        scroll_to_first_thumbnail(&mut h);
-        let first = tile(&h, 1);
-        assert!(h.query_by_role_and_label(Role::ListItem, &visible.to_string()).is_none_or(|node| !view(&h).contains_rect(node.rect())));
+        assert_eq!(fully_visible_tile(&h, visible), Some(before), "revealing an in-view slide leaves the view still");
+        let first = scroll_to_first_thumbnail(&mut h)?;
+        assert!(fully_visible_tile(&h, visible).is_none(), "the user's scroll moves slide {visible} out of view");
         h.run_steps(12);
-        assert_eq!(tile(&h, 1), first, "the unchanged current slide does not undo that scroll");
+        assert_eq!(fully_visible_tile(&h, 1), Some(first), "the unchanged current slide does not undo that scroll");
         assert_eq!(deck(&h)?.selection.slide, visible - 1);
         Ok(())
     }
@@ -561,12 +563,9 @@ mod tests {
         }
         session.execute("slide.go", &json!({"index": first})).map_err(|error| error.to_string())?;
         let mut h = editor(session, 800.0);
-        scroll_to_first_thumbnail(&mut h);
+        scroll_to_first_thumbnail(&mut h)?;
         assert_eq!(deck(&h)?.selection.slide, first);
-        assert!(
-            h.query_by_role_and_label(Role::ListItem, &(first + 1).to_string()).is_none_or(|node| !view(&h).contains_rect(node.rect())),
-            "the active slide's thumbnail is offscreen"
-        );
+        assert!(fully_visible_tile(&h, first + 1).is_none(), "the active slide's thumbnail is offscreen");
 
         h.key_press_modifiers(Modifiers::COMMAND, Key::F);
         h.run_steps(4);
@@ -578,7 +577,7 @@ mod tests {
             h.key_press(Key::Enter);
             h.run_steps(12);
             assert_eq!(deck(&h)?.selection.slide, index);
-            assert!(view(&h).contains_rect(tile(&h, index + 1)), "Find reveals slide {}", index + 1);
+            assert!(fully_visible_tile(&h, index + 1).is_some(), "Find reveals slide {}", index + 1);
             assert!(h.get_by_role_and_label(Role::TextInput, "Find what:").is_focused(), "the thumbnail reveal leaves focus in Find");
         }
         Ok(())
@@ -829,7 +828,7 @@ mod tests {
         h.run_steps(12);
 
         assert_eq!(deck(&h)?.selection.slide, matched);
-        assert!(view(&h).contains_rect(tile(&h, matched + 1)), "Find reveals the matched slide's thumbnail");
+        assert!(fully_visible_tile(&h, matched + 1).is_some(), "Find reveals the matched slide's thumbnail");
         assert!(!h.state().sorter.collapsed.contains(&matched_fold));
         assert!(h.state().sorter.collapsed.contains(&other_fold), "the unrelated section remains folded");
         assert!(h.get_by_role_and_label(Role::TextInput, "Find what:").is_focused());
