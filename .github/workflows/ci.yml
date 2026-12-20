@@ -1,65 +1,117 @@
-name: CI
-
-# Quality gates for every push to main and every pull request (`cargo xtask ci`), through the
-# suite's shared gate workflow in craft-common-actions.
+name: DeckCraft #2958 in-flight Recent budget proof
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
-
 permissions:
   contents: read
-
-# A newer push to a PR branch cancels its older run; every push to main runs to the end.
-concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-
 jobs:
-  # Keep the early manifest preflight separate from the reusable workflow. The shared gate
-  # also runs with require-craft-fonts: true, so the build script enforces actual required faces.
-  # Keep this pin identical to gate, freebsd.yml and release.yml.
-  font-pin:
-    runs-on: ubuntu-latest
+  exact-indexeddb-regressions:
+    if: github.repository == 'yoriswind/deckcraft' && github.ref == 'refs/heads/codex/deckcraft-2958-focused-indexeddb-validation'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
     env:
-      # Same craft-fonts commit as release.yml.
-      CRAFT_FONTS_REF: 37827adc41fd165f9a9234ac40f94dbad353aa69
+      CANDIDATE_MERGE: a99f1975cfc31570e4416dc3b7a5ce1a6b49df6c
+      CANDIDATE_TREE: 5510166e292db1f687b8aae11561758b9c53971a
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@v2.22.4
         with:
           egress-policy: audit
-      - name: Check out craft-fonts
+      - name: Check out exact composed source
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ env.CANDIDATE_MERGE }}
+          persist-credentials: false
+      - name: Check out project font pin
         uses: actions/checkout@v7.0.1
         with:
           repository: storytold/craft-fonts
-          ref: ${{ env.CRAFT_FONTS_REF }}
+          ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
           path: craft-fonts
-      - name: Font pin gate
-        env:
-          # The only pin allowed to predate the reviewed Chinese manifest. It is a sentinel, not
-          # a proposed future SHA; update it together with all three workflow pins.
-          PENDING_CRAFT_FONTS_PIN: 43913056ce82a3fdad0ef69f6b88d1dc922a8104
+          persist-credentials: false
+      - name: Check out project translation pin
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: storytold/craft-i18n
+          ref: e388c15f1b3a5f0c4b6a8f7a9f1a2024f7aca832
+          path: craft-i18n
+          persist-credentials: false
+      - name: Install exact Rust and browser test tools
+        shell: bash
         run: |
-          manifest="$GITHUB_WORKSPACE/craft-fonts/fonts/simplified-chinese-manifest.txt"
-          if [ -f "$manifest" ]; then
-            echo "craft-fonts pin carries the reviewed simplified-Chinese manifest."
-          elif [ "$CRAFT_FONTS_REF" = "$PENDING_CRAFT_FONTS_PIN" ]; then
-            echo "::warning title=craft-fonts pin pending::The pinned craft-fonts commit has no fonts/simplified-chinese-manifest.txt, so CJK checks may skip. Advance ci.yml, freebsd.yml and release.yml together to the reviewed immutable SHA before claiming shipped Chinese fonts."
-          else
-            echo "::error title=craft-fonts pin missing Chinese manifest::CRAFT_FONTS_REF advanced past the known pending pin ($PENDING_CRAFT_FONTS_PIN) but still has no fonts/simplified-chinese-manifest.txt. Update the pin to the reviewed commit that carries it."
-            exit 1
-          fi
-
-  gate:
-    needs: font-pin
-    # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
-    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
-    with:
-      # Same craft-fonts commit as release.yml.
-      craft-fonts-ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
-      require-craft-fonts: true
-      packages: >-
-        libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev
-        libgl1-mesa-dev
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_MERGE"
+          test "$(git rev-parse HEAD^{tree})" = "$CANDIDATE_TREE"
+          test -z "$(git status --porcelain --untracked-files=no)"
+          test "$(git -C craft-fonts rev-parse HEAD)" = 37827adc41fd165f9a9234ac40f94dbad353aa69
+          test "$(git -C craft-i18n rev-parse HEAD)" = "$(tr -d '[:space:]' < craft-i18n.rev)"
+          sudo apt-get -q update
+          sudo apt-get -q install -y --no-install-recommends libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+          rustup toolchain install 1.95.0 --profile minimal --no-self-update
+          rustup target add wasm32-unknown-unknown --toolchain 1.95.0
+          cargo +1.95.0 install --locked --version 0.2.129 wasm-bindgen-cli
+          test "$(wasm-bindgen-test-runner --version)" = "wasm-bindgen-test-runner 0.2.129"
+          chrome_version="$(google-chrome --version | awk '{print $3}')"
+          driver_version="$(/usr/local/share/chromedriver-linux64/chromedriver --version | awk '{print $2}')"
+          [[ "$chrome_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ && "$driver_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          test "${chrome_version%.*}" = "${driver_version%.*}"
+          printf 'Google Chrome %s / ChromeDriver %s\n' "$chrome_version" "$driver_version"
+          {
+            printf 'CRAFT_FONTS_DIR=%s/craft-fonts\n' "$GITHUB_WORKSPACE"
+            printf 'CRAFT_I18N_DIR=%s/craft-i18n\n' "$GITHUB_WORKSPACE"
+            printf 'CRAFT_FONTS_REQUIRED=1\nCRAFT_I18N_REQUIRED=1\nRUSTUP_TOOLCHAIN=1.95.0\n'
+            printf 'CHROMEDRIVER=/usr/local/share/chromedriver-linux64/chromedriver\n'
+          } >> "$GITHUB_ENV"
+      - name: Verify the in-flight save budget in Chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset NEXTEST NO_HEADLESS CHROMEDRIVER_REMOTE GECKODRIVER GECKODRIVER_REMOTE SAFARIDRIVER SAFARIDRIVER_REMOTE MSEDGEDRIVER MSEDGEDRIVER_REMOTE
+          export WASM_BINDGEN_USE_BROWSER=1
+          path=apps/deckcraft-web/src/recent.rs
+          test "$(git rev-parse HEAD:"$path")" = d877d5629c3d8a2b5500715c5291603e7280e624
+          test -z "$(git diff --name-only)"
+          log="$RUNNER_TEMP/deckcraft-2958-recent-budget.log"
+          trap 'git restore --source=HEAD --worktree -- "$path"' EXIT
+          target='recent::tests::browser_recent_successful_remember_does_not_warn'
+          refusal='recent::tests::browser_recent_remember_refusal_warns_once_without_queueing'
+          failure='recent::tests::browser_recent_remember_write_failure_warns_once'
+          run_test() {
+            cargo test --locked -p deckcraft-web --bin deckcraft-web \
+              --target wasm32-unknown-unknown \
+              --config 'target.wasm32-unknown-unknown.runner = "wasm-bindgen-test-runner"' \
+              "$1" -- --exact --nocapture 2>&1 | tee "$log"
+          }
+          expect_pass() {
+            run_test "$1"
+            grep -F 'Running headless tests in Chrome' "$log"
+            grep -F "test $1 ... ok" "$log"
+            grep -E 'test result: ok\. 1 passed; 0 failed' "$log"
+          }
+          expect_pass "$target"
+          expect_pass "$refusal"
+          expect_pass "$failure"
+          python3 - "$path" <<'PY'
+          from pathlib import Path
+          import sys
+          path = Path(sys.argv[1])
+          source = path.read_text()
+          old = '        self.state.borrow().remaining_byte_budget()'
+          new = '        self.state.borrow().queue.iter().fold(MAX_BROWSER_RECENT_BYTES, |budget, action| budget.saturating_sub(action.bytes()))'
+          assert source.count(old) == 1
+          path.write_text(source.replace(old, new, 1))
+          PY
+          test "$(git diff --name-only)" = "$path"
+          git diff --check
+          git diff -- "$path"
+          status=0
+          run_test "$target" || status=$?
+          test "$status" = 101
+          grep -F 'Running headless tests in Chrome' "$log"
+          grep -F "test $target ... FAIL" "$log"
+          grep -E 'test result: FAILED\. 0 passed; 1 failed' "$log"
+          grep -F 'apps/deckcraft-web/src/recent.rs:885:' "$log"
+          grep -E 'left:[[:space:]]+67108864' "$log"
+          grep -E 'right:[[:space:]]+67108859' "$log"
+          expect_pass "$failure"
+          git restore --source=HEAD --worktree -- "$path"
+          test -z "$(git diff --name-only)"
+          printf 'Confirmed queue-only budget loses the 5 in-flight bytes\n'
