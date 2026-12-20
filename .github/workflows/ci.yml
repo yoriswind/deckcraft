@@ -1,4 +1,4 @@
-name: DeckCraft #3098 PDF writer dependency proof
+name: "DeckCraft #3098 PDF writer and chart compatibility proof"
 
 on:
   workflow_dispatch:
@@ -26,7 +26,7 @@ jobs:
           persist-credentials: false
       - name: Install the Rust toolchain
         shell: bash
-        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --target wasm32-unknown-unknown --no-self-update
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy --target wasm32-unknown-unknown --no-self-update
       - name: Run the PDF dependency gate and its unit tests
         shell: bash
         run: |
@@ -34,9 +34,77 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git rev-parse HEAD:Cargo.toml)" = c1f881f33d7e13933b4a11db398ce7d355885529
           test "$(git rev-parse HEAD:Cargo.lock)" = 0b81cc9597819f2ef2533b9ad7ac2ed118b7c240
-          test "$(git rev-parse HEAD:xtask/src/pdf_deps.rs)" = fb274137294522cde791775613ea39f716024e8e
+          test "$(git rev-parse HEAD:xtask/src/pdf_deps.rs)" = 59bf8d2787cdab442d2c8644045a66a4e50041d4
           cargo fmt --all -- --check
           # Run the same gate as cargo xtask pdf-deps, with --locked on the outer Cargo invocation.
           cargo run --locked --package xtask -- pdf-deps
           cargo test --locked --package xtask pdf_deps::tests
+          cargo clippy --locked --package xtask --all-targets -- -D warnings
+          git diff --exit-code
+
+  exact-regression:
+    name: Verify PPTX round trips, model and chart rendering
+    if: github.repository == 'yoriswind/deckcraft' && github.ref == 'refs/heads/codex/deckcraft-3098-focused-thumbnail-validation'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@v2.22.4
+        with:
+          egress-policy: audit
+      - name: Check out exact composed source
+        uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check out the project font pin
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: storytold/craft-fonts
+          ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
+          path: craft-fonts
+          persist-credentials: false
+      - name: Check out the project translation pin
+        uses: actions/checkout@v7.0.1
+        with:
+          repository: storytold/craft-i18n
+          ref: e388c15f1b3a5f0c4b6a8f7a9f1a2024f7aca832
+          path: craft-i18n
+          persist-credentials: false
+      - name: Set up the Ubuntu library test
+        shell: bash
+        run: |
+          test "$(git -C craft-fonts rev-parse HEAD)" = 37827adc41fd165f9a9234ac40f94dbad353aa69
+          test "$(git -C craft-i18n rev-parse HEAD)" = "$(tr -d '[:space:]' < craft-i18n.rev)"
+          {
+            printf 'CRAFT_FONTS_DIR=%s/craft-fonts\n' "$GITHUB_WORKSPACE"
+            printf 'CRAFT_I18N_DIR=%s/craft-i18n\n' "$GITHUB_WORKSPACE"
+            printf 'CRAFT_FONTS_REQUIRED=1\nCRAFT_I18N_REQUIRED=1\nRUSTUP_TOOLCHAIN=1.100.1\n'
+          } >> "$GITHUB_ENV"
+          sudo apt-get -q update
+          sudo apt-get -q install -y --no-install-recommends libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
+          rustup toolchain install 1.100.1 --profile minimal --component clippy --no-self-update
+      - name: Verify exact composed source, then test the affected consumers
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD:Cargo.toml)" = c1f881f33d7e13933b4a11db398ce7d355885529
+          test "$(git rev-parse HEAD:Cargo.lock)" = 0b81cc9597819f2ef2533b9ad7ac2ed118b7c240
+          test "$(git rev-parse HEAD:crates/model/src/chart.rs)" = 32da0f6779597ba9c1158cd939a9a7b52ce397de
+          test "$(git rev-parse HEAD:crates/model/src/text.rs)" = a8351d5dc4b5da80df16164723149dd128ee11bc
+          test "$(git rev-parse HEAD:crates/pptx/src/convert.rs)" = 20e12674d17467c45c782b611cf927a609def1b8
+          test "$(git rev-parse HEAD:crates/pptx/tests/it/chart_embed.rs)" = 6bf55cf71a8e3884a0819b29fa50b80eb51a88f4
+          test "$(git rev-parse HEAD:crates/pptx/tests/it/default_text_style.rs)" = 6c82a3db69cf062756eacb635ba608e307712657
+          test "$(git rev-parse HEAD:crates/render/src/chart.rs)" = 60bf46c4a3bff95b58e2aa8806f0076c4811a5f7
+          test "$(git rev-parse HEAD:crates/render/src/radar.rs)" = 8ecb2699a42ace7bfc4d16406e5078c8349e6370
+          test "$(git rev-parse HEAD:crates/render/src/tests.rs)" = 01d972d7f87215aad46466617c2998abe7a8cd5c
+          test -z "$(git status --porcelain --untracked-files=no)"
+          cargo test --locked -p deckcraft-pptx
+          cargo test --locked -p deckcraft-model --lib
+          cargo test --locked -p deckcraft-render --lib tests::a_legend_entry_draws_its_own_text_colour_and_size -- --exact
+          cargo test --locked -p deckcraft-render --lib tests::hidden_category_labels_do_not_paint_over_the_plot -- --exact
+          cargo clippy --locked -p deckcraft-model -p deckcraft-render -p deckcraft-pptx --all-targets -- -D warnings
           git diff --exit-code
