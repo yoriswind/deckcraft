@@ -168,20 +168,26 @@ fn new(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
-/// The placeholder a new slide's `body` goes into: the layout's main content placeholder.
-/// Prefers `idx="1"` (the content slot PowerPoint fills), then a full-size text placeholder over
-/// a `half`/`quarter` one, then a text placeholder over a picture/chart/table one; ties keep
-/// shape order, so a layout with a single body placeholder behaves as before.
-fn body_placeholder(shapes: &mut [deckcraft_model::Shape]) -> Option<&mut deckcraft_model::Shape> {
+/// Whether a placeholder of this kind holds text (a picture, chart, table, diagram or media
+/// placeholder holds only its object).
+fn holds_text(kind: deckcraft_model::PhType) -> bool {
     use deckcraft_model::PhType;
+    kind.is_title() || matches!(kind, PhType::Body | PhType::Obj | PhType::SubTitle)
+}
+
+/// The placeholder a new slide's `body` goes into: the layout's main content placeholder.
+/// Prefers a text placeholder over a picture/chart/table one (Picture with Caption has its
+/// picture at `idx="1"`), then `idx="1"` (the content slot PowerPoint fills), then a full-size
+/// placeholder over a `half`/`quarter` one; ties keep shape order, so a layout with a single
+/// body placeholder behaves as before.
+fn body_placeholder(shapes: &mut [deckcraft_model::Shape]) -> Option<&mut deckcraft_model::Shape> {
     let rank = |sh: &deckcraft_model::Shape| {
         let ph = sh.ph.as_ref()?;
         if ph.kind.is_title() {
             return None;
         }
-        let text = matches!(ph.kind, PhType::Body | PhType::Obj | PhType::SubTitle);
         let small = matches!(ph.size.as_deref(), Some("half" | "quarter"));
-        Some((ph.idx != 1, small, !text))
+        Some((!holds_text(ph.kind), ph.idx != 1, small))
     };
     let best = shapes.iter().enumerate().filter_map(|(i, sh)| rank(sh).map(|r| (r, i))).min()?.1;
     shapes.get_mut(best)
@@ -512,6 +518,16 @@ fn hide(s: &mut Session, p: &Value) -> Result<Value> {
 pub fn apply_layout(doc: &mut Presentation, index: usize, layout: LayoutId) -> Result<()> {
     let lay_shapes: Vec<deckcraft_model::Shape> =
         doc.layout(layout).map(|(_, l)| l.shapes.clone()).ok_or_else(|| bad("slide.layout", "no such layout"))?;
+    // Where the slide's placeholders without a position of their own are drawn on the old layout,
+    // for a leftover that keeps its content.
+    let old_pos: Vec<(deckcraft_model::ShapeId, deckcraft_geom::Xfrm)> = doc
+        .slides
+        .get(index)
+        .and_then(|sl| {
+            let ctx = deckcraft_model::resolve::Ctx::for_slide(doc, sl)?;
+            Some(sl.shapes.iter().filter(|o| o.ph.is_some() && o.xfrm.is_none()).map(|o| (o.id, deckcraft_model::resolve::xfrm(&ctx, o))).collect())
+        })
+        .unwrap_or_default();
     let mut fresh = vec![];
     for ls in lay_shapes.iter().filter(|x| x.ph.as_ref().is_some_and(|p| !p.kind.is_footer_kind())) {
         let id = deckcraft_model::ShapeId(doc.alloc_id().ok_or_else(|| bad("slide.layout", NO_ID_SPACE))?);
@@ -523,11 +539,14 @@ pub fn apply_layout(doc: &mut Presentation, index: usize, layout: LayoutId) -> R
     let mut out = vec![];
     for (id, ls) in fresh {
         let Some(lph) = ls.ph.clone() else { continue };
-        // Find matching old placeholder: same idx, else same title-ness/compatible type.
-        let k = old
-            .iter()
-            .position(|o| o.ph.as_ref().is_some_and(|p| p.kind == lph.kind && (p.idx == lph.idx || lph.kind.is_title())))
-            .or_else(|| old.iter().position(|o| o.ph.as_ref().is_some_and(|p| p.kind.is_title() == lph.kind.is_title() && !p.kind.is_footer_kind())));
+        // Find matching old placeholder: same idx, else same title-ness/compatible type. Text
+        // never moves into a placeholder that holds only a picture, chart, table or media.
+        let fits = |o: &deckcraft_model::Shape| holds_text(lph.kind) || !matches!(o.kind, deckcraft_model::ShapeKind::Shape);
+        let k =
+            old.iter().position(|o| o.ph.as_ref().is_some_and(|p| p.kind == lph.kind && (p.idx == lph.idx || lph.kind.is_title()))).or_else(|| {
+                old.iter()
+                    .position(|o| fits(o) && o.ph.as_ref().is_some_and(|p| p.kind.is_title() == lph.kind.is_title() && !p.kind.is_footer_kind()))
+            });
         match k {
             Some(k) => {
                 let mut o = old.remove(k);
@@ -544,9 +563,13 @@ pub fn apply_layout(doc: &mut Presentation, index: usize, layout: LayoutId) -> R
         }
     }
     // Leftover placeholders with content stay as they were (positioned); empty ones go.
-    for o in old {
+    for mut o in old {
         let empty_ph = o.ph.is_some() && o.text.as_ref().is_none_or(|t| t.is_empty()) && matches!(o.kind, deckcraft_model::ShapeKind::Shape);
         if !empty_ph {
+            // Keep it where it was drawn, not where the new layout's placeholder with its idx is.
+            if o.ph.is_some() && o.xfrm.is_none() {
+                o.xfrm = old_pos.iter().find(|(id, _)| *id == o.id).map(|(_, x)| *x);
+            }
             out.push(o);
         }
     }
@@ -1138,6 +1161,59 @@ mod tests {
         let got: Vec<(u8, String)> = paras.iter().map(|p| (p.level, p.text())).collect();
         let want = [(0, "Level one"), (1, "Level two"), (2, "Level three"), (0, "Level one again")];
         assert_eq!(got, want.iter().map(|(l, t)| (*l, t.to_string())).collect::<Vec<_>>());
+    }
+
+    /// The current slide's placeholder texts by kind, leaving out empty ones.
+    fn texts_by_kind(s: &Session) -> Vec<(deckcraft_model::PhType, String)> {
+        let st = s.doc().expect("doc");
+        let slide = st.doc.slides.get(st.selection.slide).expect("slide");
+        slide.shapes.iter().filter_map(|x| Some((x.ph.as_ref()?.kind, x.text.as_ref()?.text()))).filter(|(_, t)| !t.is_empty()).collect()
+    }
+
+    #[test]
+    fn new_slide_body_skips_a_picture_placeholder() {
+        // Picture with Caption has its picture placeholder at idx 1; the body is the caption.
+        let mut s = Session::with_new();
+        s.execute("slide.new", &json!({"layout": "pictureWithCaption", "title": "T", "body": "Caption"})).expect("new slide");
+        let texts = texts_by_kind(&s);
+        assert!(texts.contains(&(deckcraft_model::PhType::Body, "Caption".into())), "{texts:?}");
+        assert!(texts.iter().all(|(k, _)| *k != deckcraft_model::PhType::Picture), "{texts:?}");
+    }
+
+    #[test]
+    fn layout_change_does_not_put_text_in_a_picture_placeholder() {
+        let mut s = Session::with_new();
+        s.execute("slide.new", &json!({"layout": "titleAndContent", "title": "T", "body": "One\nTwo"})).expect("new slide");
+        s.execute("slide.layout", &json!({"layout": "pictureWithCaption"})).expect("layout");
+        let texts = texts_by_kind(&s);
+        assert!(texts.contains(&(deckcraft_model::PhType::Body, "One\nTwo".into())), "{texts:?}");
+        assert!(texts.iter().all(|(k, _)| *k != deckcraft_model::PhType::Picture), "{texts:?}");
+    }
+
+    #[test]
+    fn leftover_text_keeps_its_position_when_the_new_layout_has_only_a_picture() {
+        // A layout with a picture placeholder at idx 1 and no text placeholder after it.
+        let mut s = Session::with_new();
+        s.execute("slide.new", &json!({"layout": "titleAndContent", "title": "T", "body": "One\nTwo"})).expect("new slide");
+        let st = s.doc_mut().expect("doc");
+        let slide_index = st.selection.slide;
+        let master = super::current_master(&st.doc, &st.selection);
+        let target = super::find_layout(&st.doc, &json!("pictureWithCaption"), master).expect("layout");
+        let doc = std::sync::Arc::make_mut(&mut st.doc);
+        for m in &mut doc.masters {
+            if let Some(l) = std::sync::Arc::make_mut(m).layouts.iter_mut().find(|l| l.id == target) {
+                l.shapes.retain(|x| x.ph.as_ref().is_none_or(|p| p.kind != deckcraft_model::PhType::Body));
+            }
+        }
+        let before = {
+            let sl = &doc.slides[slide_index];
+            let ctx = deckcraft_model::resolve::Ctx::for_slide(doc, sl).expect("ctx");
+            let body = sl.shapes.iter().find(|x| x.text.as_ref().is_some_and(|t| t.text() == "One\nTwo")).expect("body");
+            deckcraft_model::resolve::xfrm(&ctx, body)
+        };
+        super::apply_layout(doc, slide_index, target).expect("apply");
+        let body = doc.slides[slide_index].shapes.iter().find(|x| x.text.as_ref().is_some_and(|t| t.text() == "One\nTwo")).expect("body kept");
+        assert_eq!(body.xfrm, Some(before));
     }
 
     fn deck_of(n: usize) -> Session {
