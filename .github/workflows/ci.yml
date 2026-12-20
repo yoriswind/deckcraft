@@ -1,4 +1,4 @@
-name: DeckCraft #3098 compatible SDK proof
+name: DeckCraft #3098 PDF writer dependency proof
 
 on:
   workflow_dispatch:
@@ -7,132 +7,36 @@ permissions:
   contents: read
 
 jobs:
-  exact-regression:
-    name: Verify DeckCraft master thumbnails, SDK UI adapters and PPTX
+  pdf-deps:
+    name: Verify pinned PDF writer sources and target features
     if: github.repository == 'yoriswind/deckcraft' && github.ref == 'refs/heads/codex/deckcraft-3098-focused-thumbnail-validation'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 20
     env:
-      CARGO_PROFILE_TEST_DEBUG: '0'
+      RUSTUP_TOOLCHAIN: 1.100.1
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@v2.22.4
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
         with:
           egress-policy: audit
-      - name: Check out exact PR source
-        uses: actions/checkout@v7.0.1
+      - name: Check out exact composed source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Check out the project font pin
-        uses: actions/checkout@v7.0.1
-        with:
-          repository: storytold/craft-fonts
-          ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
-          path: craft-fonts
-          persist-credentials: false
-      - name: Check out the project translation pin
-        uses: actions/checkout@v7.0.1
-        with:
-          repository: storytold/craft-i18n
-          ref: e388c15f1b3a5f0c4b6a8f7a9f1a2024f7aca832
-          path: craft-i18n
-          persist-credentials: false
-      - name: Set up the Ubuntu library test
+      - name: Install the Rust toolchain
         shell: bash
-        run: |
-          test "$(git -C craft-fonts rev-parse HEAD)" = 37827adc41fd165f9a9234ac40f94dbad353aa69
-          test "$(git -C craft-i18n rev-parse HEAD)" = "$(tr -d '[:space:]' < craft-i18n.rev)"
-          {
-            printf 'CRAFT_FONTS_DIR=%s/craft-fonts\n' "$GITHUB_WORKSPACE"
-            printf 'CRAFT_I18N_DIR=%s/craft-i18n\n' "$GITHUB_WORKSPACE"
-            printf 'CRAFT_FONTS_REQUIRED=1\nCRAFT_I18N_REQUIRED=1\nRUSTUP_TOOLCHAIN=1.100.1\n'
-          } >> "$GITHUB_ENV"
-          sudo apt-get -q update
-          sudo apt-get -q install -y --no-install-recommends libasound2-dev libxkbcommon-dev libwayland-dev libx11-dev libxrandr-dev libxi-dev libgl1-mesa-dev
-          rustup toolchain install 1.100.1 --profile minimal --no-self-update
-      - name: Verify exact SDK and app source, then run PPTX and thumbnail tests
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt --target wasm32-unknown-unknown --no-self-update
+      - name: Run the PDF dependency gate and its unit tests
         shell: bash
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git rev-parse HEAD:Cargo.toml)" = c1f881f33d7e13933b4a11db398ce7d355885529
           test "$(git rev-parse HEAD:Cargo.lock)" = 0b81cc9597819f2ef2533b9ad7ac2ed118b7c240
-          test "$(git rev-parse HEAD:crates/pptx/src/convert.rs)" = afc5159e97103c63848069ba9cdc219187fbe93c
-          test "$(git rev-parse HEAD:crates/ui-egui/src/panels/thumbs.rs)" = ab43371494c4fd286da32fb5ea836b731b9f2dd9
-          test "$(git rev-parse HEAD:crates/ui-egui/src/app.rs)" = 03a9b17562ed5c0a8ffeb9c154f323ac5f472c99
-          test "$(git rev-parse HEAD:crates/ui-egui/src/backstage/print.rs)" = d631be70be356ca0f34ccd5deed7b11b0f29af2c
-          test "$(git rev-parse HEAD:crates/ui-egui/src/backstage/tests.rs)" = 2332be9b2a4db6ec4c7901ffbef81f904f09a1cc
-          test "$(git rev-parse HEAD:crates/ui-egui/src/dialogs.rs)" = 9c0e811c8092aa1d10e30278fe24afc284193db2
-          test "$(git rev-parse HEAD:crates/ui-egui/src/dialogs/closing.rs)" = b1ac7995b81c19017e4d6099e5c309759a56f82f
-          test "$(git rev-parse HEAD:crates/ui-egui/src/inbox_tests.rs)" = 097833f81ca2e9d00c9924a943ba85a427171a83
-          test "$(git rev-parse HEAD:apps/deckcraft-web/src/web.rs)" = 4d0820d15c54270a07c22367c675d1816835bd53
-          test "$(git rev-parse HEAD:crates/ui-egui/src/app/frame.rs)" = 6494649d76f3f9b56247a19918947fe6f887fec8
-          test -z "$(git status --porcelain --untracked-files=no)"
-          cargo test --locked -p deckcraft-ui-egui --lib panels::thumbs::tests::master_pane_thumbnails_keep_names_and_select_layouts -- --exact
-          cargo test --locked -p deckcraft-ui-egui --lib panels::thumbs::tests::master_thumbnail_widths_grow_beyond_the_shared_cap -- --exact
-          cargo test --locked -p deckcraft-ui-egui --lib dialogs::closing::tests
-          cargo test --locked -p deckcraft-ui-egui --lib backstage::tests::close_closes_and_asks_about_unsaved_changes -- --exact
-          cargo test --locked -p deckcraft-ui-egui --lib backstage::tests::host_close_prompt_keeps_the_presentation_when_the_save_fails -- --exact
-          cargo test --locked -p deckcraft-ui-egui --lib backstage::tests::print_previews_pages_and_prints_a_pdf -- --exact
-          cargo test --locked -p deckcraft-ui-egui --lib inbox_tests::a_pathless_drop_with_bytes_inserts_and_an_unread_one_is_reported -- --exact
-          cargo test --locked -p deckcraft-pptx
-
-  web-compile:
-    name: Compile the browser shell on the same SDK
-    if: github.repository == 'yoriswind/deckcraft' && github.ref == 'refs/heads/codex/deckcraft-3098-focused-thumbnail-validation'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 35
-    steps:
-      - name: Harden runner
-        uses: step-security/harden-runner@v2.22.4
-        with:
-          egress-policy: audit
-      - name: Check out exact PR source
-        uses: actions/checkout@v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Check out the project font pin
-        uses: actions/checkout@v7.0.1
-        with:
-          repository: storytold/craft-fonts
-          ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
-          path: craft-fonts
-          persist-credentials: false
-      - name: Check out the project translation pin
-        uses: actions/checkout@v7.0.1
-        with:
-          repository: storytold/craft-i18n
-          ref: e388c15f1b3a5f0c4b6a8f7a9f1a2024f7aca832
-          path: craft-i18n
-          persist-credentials: false
-
-      - name: Verify exact source and check the WebAssembly target
-        shell: bash
-        env:
-          RUSTUP_TOOLCHAIN: 1.100.1
-          CRAFT_FONTS_REQUIRED: '1'
-          CRAFT_I18N_REQUIRED: '1'
-        run: |
-          set -euo pipefail
-          test "$(git -C craft-fonts rev-parse HEAD)" = 37827adc41fd165f9a9234ac40f94dbad353aa69
-          test "$(git -C craft-i18n rev-parse HEAD)" = "$(tr -d '[:space:]' < craft-i18n.rev)"
-          export CRAFT_FONTS_DIR="$GITHUB_WORKSPACE/craft-fonts"
-          export CRAFT_I18N_DIR="$GITHUB_WORKSPACE/craft-i18n"
-          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD:Cargo.toml)" = c1f881f33d7e13933b4a11db398ce7d355885529
-          test "$(git rev-parse HEAD:Cargo.lock)" = 0b81cc9597819f2ef2533b9ad7ac2ed118b7c240
-          test "$(git rev-parse HEAD:crates/pptx/src/convert.rs)" = afc5159e97103c63848069ba9cdc219187fbe93c
-          test "$(git rev-parse HEAD:crates/ui-egui/src/panels/thumbs.rs)" = ab43371494c4fd286da32fb5ea836b731b9f2dd9
-          test "$(git rev-parse HEAD:crates/ui-egui/src/app.rs)" = 03a9b17562ed5c0a8ffeb9c154f323ac5f472c99
-          test "$(git rev-parse HEAD:crates/ui-egui/src/backstage/print.rs)" = d631be70be356ca0f34ccd5deed7b11b0f29af2c
-          test "$(git rev-parse HEAD:crates/ui-egui/src/backstage/tests.rs)" = 2332be9b2a4db6ec4c7901ffbef81f904f09a1cc
-          test "$(git rev-parse HEAD:crates/ui-egui/src/dialogs.rs)" = 9c0e811c8092aa1d10e30278fe24afc284193db2
-          test "$(git rev-parse HEAD:crates/ui-egui/src/dialogs/closing.rs)" = b1ac7995b81c19017e4d6099e5c309759a56f82f
-          test "$(git rev-parse HEAD:crates/ui-egui/src/inbox_tests.rs)" = 097833f81ca2e9d00c9924a943ba85a427171a83
-          test "$(git rev-parse HEAD:apps/deckcraft-web/src/web.rs)" = 4d0820d15c54270a07c22367c675d1816835bd53
-          test "$(git rev-parse HEAD:crates/ui-egui/src/app/frame.rs)" = 6494649d76f3f9b56247a19918947fe6f887fec8
-          test -z "$(git status --porcelain --untracked-files=no)"
-          rustup toolchain install 1.100.1 --profile minimal --target wasm32-unknown-unknown --no-self-update
-          cargo check --locked -p deckcraft-web --target wasm32-unknown-unknown
+          test "$(git rev-parse HEAD:xtask/src/pdf_deps.rs)" = fb274137294522cde791775613ea39f716024e8e
+          cargo fmt --all -- --check
+          # Run the same gate as cargo xtask pdf-deps, with --locked on the outer Cargo invocation.
+          cargo run --locked --package xtask -- pdf-deps
+          cargo test --locked --package xtask pdf_deps::tests
+          git diff --exit-code
