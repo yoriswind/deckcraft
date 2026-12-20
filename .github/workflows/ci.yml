@@ -56,7 +56,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git rev-parse HEAD:Cargo.toml)" = c1f881f33d7e13933b4a11db398ce7d355885529
           test "$(git rev-parse HEAD:Cargo.lock)" = 0b81cc9597819f2ef2533b9ad7ac2ed118b7c240
-          test "$(git rev-parse HEAD:crates/pptx/src/convert.rs)" = e3cc849ce4312b3752b0f15afc78f7a688cd3838
+          test "$(git rev-parse HEAD:crates/pptx/src/convert.rs)" = afc5159e97103c63848069ba9cdc219187fbe93c
           test "$(git rev-parse HEAD:crates/ui-egui/src/panels/thumbs.rs)" = ab43371494c4fd286da32fb5ea836b731b9f2dd9
           test -z "$(git status --porcelain --untracked-files=no)"
           cargo test --locked -p deckcraft-pptx
