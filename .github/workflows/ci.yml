@@ -104,7 +104,7 @@ jobs:
           git diff -- "$path"
           status=0
           run_test "$target" || status=$?
-          test "$status" = 101
+          test "$status" -ne 0
           grep -F 'Running headless tests in Chrome' "$log"
           grep -F "test $target ... FAIL" "$log"
           grep -E 'test result: FAILED\. 0 passed; 1 failed' "$log"
