@@ -61,7 +61,7 @@ jobs:
         set -euo pipefail
         target=crates/anim/src/morph.rs
         test "$(git rev-parse HEAD:"$target")" = 6420afb6f0a507528011c9fc584e0ecb83948b59
-        test "$(git rev-parse HEAD:crates/anim/src/tests.rs)" = 523fe47bb4496038ecf3325a7be82c91850c751e
+        test "$(git rev-parse HEAD:crates/anim/src/tests.rs)" = c1471e5e1eec10d1732f3a500e6c9f86d91d1617
         test -z "$(git diff --name-only)"
         log="$RUNNER_TEMP/deckcraft-morph-formatting-proof.log"
         trap 'git restore --source=HEAD --worktree -- "$target"' EXIT
