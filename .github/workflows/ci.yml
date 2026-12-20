@@ -8,10 +8,12 @@ permissions:
 
 jobs:
   exact-regression:
-    name: Compile PPTX and verify master thumbnail sizing and selection
+    name: Verify DeckCraft master thumbnails, SDK UI adapters and PPTX
     if: github.repository == 'yoriswind/deckcraft' && github.ref == 'refs/heads/codex/deckcraft-3098-focused-thumbnail-validation'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@v2.22.4
@@ -58,7 +60,18 @@ jobs:
           test "$(git rev-parse HEAD:Cargo.lock)" = 0b81cc9597819f2ef2533b9ad7ac2ed118b7c240
           test "$(git rev-parse HEAD:crates/pptx/src/convert.rs)" = afc5159e97103c63848069ba9cdc219187fbe93c
           test "$(git rev-parse HEAD:crates/ui-egui/src/panels/thumbs.rs)" = ab43371494c4fd286da32fb5ea836b731b9f2dd9
+          test "$(git rev-parse HEAD:crates/ui-egui/src/app.rs)" = 03a9b17562ed5c0a8ffeb9c154f323ac5f472c99
+          test "$(git rev-parse HEAD:crates/ui-egui/src/backstage/print.rs)" = d631be70be356ca0f34ccd5deed7b11b0f29af2c
+          test "$(git rev-parse HEAD:crates/ui-egui/src/backstage/tests.rs)" = 2332be9b2a4db6ec4c7901ffbef81f904f09a1cc
+          test "$(git rev-parse HEAD:crates/ui-egui/src/dialogs.rs)" = 9c0e811c8092aa1d10e30278fe24afc284193db2
+          test "$(git rev-parse HEAD:crates/ui-egui/src/dialogs/closing.rs)" = b1ac7995b81c19017e4d6099e5c309759a56f82f
+          test "$(git rev-parse HEAD:crates/ui-egui/src/inbox_tests.rs)" = 097833f81ca2e9d00c9924a943ba85a427171a83
           test -z "$(git status --porcelain --untracked-files=no)"
-          cargo test --locked -p deckcraft-pptx
           cargo test --locked -p deckcraft-ui-egui --lib panels::thumbs::tests::master_pane_thumbnails_keep_names_and_select_layouts -- --exact
           cargo test --locked -p deckcraft-ui-egui --lib panels::thumbs::tests::master_thumbnail_widths_grow_beyond_the_shared_cap -- --exact
+          cargo test --locked -p deckcraft-ui-egui --lib dialogs::closing::tests
+          cargo test --locked -p deckcraft-ui-egui --lib backstage::tests::close_closes_and_asks_about_unsaved_changes -- --exact
+          cargo test --locked -p deckcraft-ui-egui --lib backstage::tests::host_close_prompt_keeps_the_presentation_when_the_save_fails -- --exact
+          cargo test --locked -p deckcraft-ui-egui --lib backstage::tests::print_previews_pages_and_prints_a_pdf -- --exact
+          cargo test --locked -p deckcraft-ui-egui --lib inbox_tests::a_pathless_drop_with_bytes_inserts_and_an_unread_one_is_reported -- --exact
+          cargo test --locked -p deckcraft-pptx
