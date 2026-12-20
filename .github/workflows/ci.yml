@@ -16,11 +16,11 @@ jobs:
       RUSTUP_TOOLCHAIN: 1.100.1
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab
+        uses: step-security/harden-runner@v2.22.4
         with:
           egress-policy: audit
       - name: Check out exact composed source
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
