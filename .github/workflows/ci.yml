@@ -57,6 +57,47 @@ jobs:
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
+      command: |
+        set -euo pipefail
+        path=crates/fonts/src/fontdb.rs
+        test "$(git rev-parse HEAD:"$path")" = 2febda91a68ae9a4afcaaf3f77a116498e55db10
+        test -z "$(git diff --name-only)"
+        trap 'git restore --source=HEAD --worktree -- "$path"' EXIT
+        target=fontdb::font_dir_tests::a_same_generation_clear_does_not_cache_a_stale_negative
+        sibling=fontdb::font_dir_tests::a_same_generation_clear_keeps_the_reloaded_record
+        log="$RUNNER_TEMP/deckcraft-font-epoch-proof.log"
+        run_test() {
+          cargo test --locked -p deckcraft-fonts --lib "$1" -- --exact --nocapture 2>&1 | tee "$log"
+        }
+        check_pass() {
+          run_test "$1"
+          grep -F "test $1 ... ok" "$log"
+          grep -F 'test result: ok. 1 passed; 0 failed' "$log"
+        }
+        check_pass "$target"
+        check_pass "$sibling"
+        python3 - "$path" <<'PY'
+        from pathlib import Path
+        import sys
+        path = Path(sys.argv[1])
+        source = path.read_text()
+        guard = "if is_current_generation() && Arc::ptr_eq(&state.epoch, &started_epoch) {"
+        binding = "let started_epoch = {"
+        assert source.count(guard) == source.count(binding) == 1
+        path.write_text(source.replace(guard, "if is_current_generation() {", 1).replace(binding, "let _started_epoch = {", 1))
+        PY
+        test "$(git diff --name-only)" = "$path"
+        git diff --check
+        check_pass "$sibling"
+        status=0
+        run_test "$target" || status=$?
+        test "$status" -ne 0
+        grep -F "test $target ... FAILED" "$log"
+        grep -F 'test result: FAILED. 0 passed; 1 failed' "$log"
+        grep -F 'assertion failed: index.paths_may_cover_with' "$log"
+        git restore --source=HEAD --worktree -- "$path"
+        test -z "$(git diff --name-only)"
+        printf 'Removing the epoch check exposed the stale negative\n'
       # Same craft-fonts commit as release.yml.
       craft-fonts-ref: 37827adc41fd165f9a9234ac40f94dbad353aa69
       require-craft-fonts: true
