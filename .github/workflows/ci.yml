@@ -67,6 +67,7 @@ jobs:
           test "$(git rev-parse HEAD:crates/ui-egui/src/dialogs/closing.rs)" = b1ac7995b81c19017e4d6099e5c309759a56f82f
           test "$(git rev-parse HEAD:crates/ui-egui/src/inbox_tests.rs)" = 097833f81ca2e9d00c9924a943ba85a427171a83
           test "$(git rev-parse HEAD:apps/deckcraft-web/src/web.rs)" = 4d0820d15c54270a07c22367c675d1816835bd53
+          test "$(git rev-parse HEAD:crates/ui-egui/src/app/frame.rs)" = 6494649d76f3f9b56247a19918947fe6f887fec8
           test -z "$(git status --porcelain --untracked-files=no)"
           cargo test --locked -p deckcraft-ui-egui --lib panels::thumbs::tests::master_pane_thumbnails_keep_names_and_select_layouts -- --exact
           cargo test --locked -p deckcraft-ui-egui --lib panels::thumbs::tests::master_thumbnail_widths_grow_beyond_the_shared_cap -- --exact
@@ -131,6 +132,7 @@ jobs:
           test "$(git rev-parse HEAD:crates/ui-egui/src/dialogs/closing.rs)" = b1ac7995b81c19017e4d6099e5c309759a56f82f
           test "$(git rev-parse HEAD:crates/ui-egui/src/inbox_tests.rs)" = 097833f81ca2e9d00c9924a943ba85a427171a83
           test "$(git rev-parse HEAD:apps/deckcraft-web/src/web.rs)" = 4d0820d15c54270a07c22367c675d1816835bd53
+          test "$(git rev-parse HEAD:crates/ui-egui/src/app/frame.rs)" = 6494649d76f3f9b56247a19918947fe6f887fec8
           test -z "$(git status --porcelain --untracked-files=no)"
           rustup toolchain install 1.100.1 --profile minimal --target wasm32-unknown-unknown --no-self-update
           cargo check --locked -p deckcraft-web --target wasm32-unknown-unknown
